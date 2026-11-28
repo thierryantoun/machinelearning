@@ -77,12 +77,26 @@ def admissible(U):
             & jnp.all(p > EPS_ADMISSIBLE))
 
 
-@jax.jit
-def generate_onpolicy_pairs(key, params):
+# par morceaux de CHUNK_ONPOLICY trajectoires : en un seul vmap, chaque couche du réseau déroulé produit un tenseur
+# (ONPOLICY_TRAJ, n, dv) (43 Go à 150 000 trajectoires), plus all_states (ONPOLICY_TRAJ, MAX_STEPS+1, 3, n) -> OOM.
+# Clés et profondeurs tirées pour toutes les trajectoires avant découpage : mêmes paires qu'en un seul vmap
+CHUNK_ONPOLICY = 10000
 
+def generate_onpolicy_pairs(key, params):
     key_ic, key_depth = random.split(key)
     keys_ic = random.split(key_ic, ONPOLICY_TRAJ)
-    ics = jax.vmap(generate_initial_data_euler)(keys_ic)  # (ONPOLICY_TRAJ, 3, n)
+    r = random.uniform(key_depth, (ONPOLICY_TRAJ, ONPOLICY_DEPTHS_PER_TRAJ))
+    morceaux = [_onpolicy_chunk(keys_ic[i:i + CHUNK_ONPOLICY], r[i:i + CHUNK_ONPOLICY], params)
+                for i in range(0, ONPOLICY_TRAJ, CHUNK_ONPOLICY)]
+    u0s_corrupted, u_finals_true, last_states, fail, ic_info = jax.tree_util.tree_map(
+        lambda *xs: jnp.concatenate(xs, axis=0), *morceaux)
+    return u0s_corrupted, u_finals_true, jnp.sum(fail), jnp.mean(ic_info["n_valid"]), last_states, fail, ic_info
+
+
+@jax.jit
+def _onpolicy_chunk(keys_ic, r, params):
+    n_traj = keys_ic.shape[0]
+    ics = jax.vmap(generate_initial_data_euler)(keys_ic)  # (n_traj, 3, n)
     ic_riemann, ic_types = jax.vmap(ic_types_euler)(keys_ic)  # (ONPOLICY_TRAJ,), (ONPOLICY_TRAJ, 3)
 
     def rollout_model(u0):
@@ -101,7 +115,6 @@ def generate_onpolicy_pairs(key, params):
     ok = jnp.concatenate([ok, jnp.zeros((ok.shape[0], 1), bool)], axis=1)
     n_valid = jnp.argmin(ok, axis=1)                                    # 1er état non admissible, >= 1 (IC ok)
 
-    r = random.uniform(key_depth, (ONPOLICY_TRAJ, ONPOLICY_DEPTHS_PER_TRAJ))
     depths = jnp.floor(r * n_valid[:, None]).astype(jnp.int32)          # dans [0, n_valid)
     gather_traj = jax.vmap(lambda states, ds: states[ds])  # (max_steps+1,3,n),(k,) -> (k,3,n)
     u0s_corrupted = jax.lax.stop_gradient(gather_traj(all_states, depths))  # (ONPOLICY_TRAJ, k, 3, n)
@@ -116,10 +129,10 @@ def generate_onpolicy_pairs(key, params):
     # diagnostic : dernier état admissible de chaque trajectoire. Pour celles qui ratent, c'est
     # l'état dont le pas suivant du réseau n'est plus admissible ; pour les saines, l'état final
     fail = n_valid <= ONPOLICY_MAX_STEPS
-    last_states = jax.lax.stop_gradient(all_states[jnp.arange(ONPOLICY_TRAJ), n_valid - 1])  # (ONPOLICY_TRAJ, 3, n)
+    last_states = jax.lax.stop_gradient(all_states[jnp.arange(n_traj), n_valid - 1])  # (n_traj, 3, n)
 
     ic_info = {"riemann": ic_riemann, "types": ic_types, "n_valid": n_valid}
-    return u0s_corrupted, u_finals_true, jnp.sum(fail), jnp.mean(n_valid), last_states, fail, ic_info
+    return u0s_corrupted, u_finals_true, last_states, fail, ic_info
 
 
 @jax.jit
