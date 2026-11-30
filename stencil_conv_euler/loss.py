@@ -2,7 +2,7 @@ import jax
 import jax.numpy as jnp
 import optax
 from network import model, stencil_conv1D
-from network_parameters import a, cfl, SOLVER, MODEL, n, lambda_hf, lambda_phys, lambda_pos, EPS_POS, EPS_Q, PHYS_NORM, LAMBDA, P, Q, MARGE
+from network_parameters import a, cfl, SOLVER, MODEL, n, lambda_hf, lambda_phys, lambda_pos, EPS_POS, EPS_Q, PHYS_NORM, LAMBDA, P, Q, MARGE, MASQUE_LOCAL
 
 if SOLVER == "advection":
     from advection_solver import advection_solver as _solver
@@ -87,7 +87,11 @@ def predict_F(params, U0):
 # U0 et F dans les unités de U0 (normalisation globale du bloc) ; fenêtre constante sur le cône -> N = N_bar -> F = f(wb)
 def predict_F_local(params, U0):
     idx    = indices_fenetres(U0.shape[-1])
-    masque = masque_cone(U0)                                 # (n, P+Q+1)
+    a      = vitesses(U0)
+    lam    = jnp.max(a[idx], axis=-1) / jnp.max(a)          # (n,) lambda_loc / LAMBDA, sur la fenêtre entière, dans ]0, 1]
+    # MASQUE_LOCAL : cône tronqué selon lambda_loc (zéros hors cône, V_loc et R_loc sur le cône) ; sinon fenêtre pleine,
+    # V_loc et R_loc sur toute la fenêtre, et le réseau apprend seul quelles cellules ignorer grâce à lam
+    masque = masque_cone(U0) if MASQUE_LOCAL else jnp.ones(idx.shape, bool)   # (n, P+Q+1)
     V, R   = V_R_loc(U0, masque)                             # (n,) chacun
     ech    = jnp.stack([R, R * V, R * V**2])                 # (3, n) échelles de (rho, m, E) par face
     W      = U0[:, idx]                                      # (3, n, P+Q+1) fenêtres maximales
@@ -98,8 +102,8 @@ def predict_F_local(params, U0):
     wb_L   = jnp.sum(W * M_L, axis=-1) / jnp.sum(M_L, axis=-1)
     wb_R   = jnp.sum(W * M_R, axis=-1) / jnp.sum(M_R, axis=-1)
     W_loc  = W / ech[:, :, None] * M                         # normalisées par face, zéros hors du cône
-    N      = model.apply(params, jnp.transpose(W_loc, (1, 2, 0)), method=stencil_conv1D.fenetres)
-    N_bar  = model.apply(params, wb / ech, masque, method=stencil_conv1D.constant_masque)
+    N      = model.apply(params, jnp.transpose(W_loc, (1, 2, 0)), lam, method=stencil_conv1D.fenetres)
+    N_bar  = model.apply(params, wb / ech, masque, lam, method=stencil_conv1D.constant_masque)
     ech_F  = jnp.stack([R * V, R * V**2, R * V**3])          # échelles des flux de masse, quantité de mouvement, énergie
     return flux(wb_L, wb_R) + ech_F * (N - N_bar)
 

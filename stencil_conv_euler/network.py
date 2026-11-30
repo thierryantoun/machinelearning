@@ -30,6 +30,9 @@ class stencil_conv1D(nn.Module):
             for _ in range(self.n_blocks)
         ]
         self.projection = nn.Dense(features=3, use_bias=True)
+        # poids de l'entrée lam = lambda_loc / LAMBDA dans le lifting (Euler : fenetres, constant_masque) :
+        # h = K^T w + k_lam * lam + bias. Init à 0 : le réseau part sans dépendance en lam
+        self.k_lam = self.param("k_lam", nn.initializers.zeros, (self.dv,))
 
     # couches ponctuelles après le lifting : (n, dv) -> (3, n)
     # activation d'abord : sans elle, lifting puis blocks_0.W (linéaires) se composeraient en une seule matrice.
@@ -55,17 +58,19 @@ class stencil_conv1D(nn.Module):
     # W : (n, p+q+1, 3) fenêtres déjà extraites (cellules j-p .. j+q de la face j+1/2), normalisées et masquées
     # (zéros hors du cône local) -> N, (3, n). Même noyau que __call__ : conv VALID de longueur p+q+1 = sum_k W[k] K[k] + b,
     # donc zéros hors cône = noyau tronqué au cône. Écrit en einsum (produit matriciel) et non via nn.Conv :
-    # n * batch mini-signaux de longueur p+q+1 -> autotuning cuDNN qui demande des dizaines de Go d'espace de travail
-    def fenetres(self, W):
+    # n * batch mini-signaux de longueur p+q+1 -> autotuning cuDNN qui demande des dizaines de Go d'espace de travail.
+    # lam : (n,) lambda_loc / LAMBDA de chaque face, entrée scalaire de plus du lifting (k_lam * lam)
+    def fenetres(self, W, lam):
         kernel = self.lifting.variables["params"]["kernel"]   # (p+q+1, 3, dv)
         bias   = self.lifting.variables["params"]["bias"]     # (dv,)
-        return self._head(jnp.einsum("nkc,kcd->nd", W, kernel) + bias)
+        return self._head(jnp.einsum("nkc,kcd->nd", W, kernel) + lam[:, None] * self.k_lam + bias)
 
     # c : (3, n), masque : (n, p+q+1) cône local de chaque face -> N sur la fenêtre constante (c_j, ..., c_j) masquée
     # par le même cône : c_j @ sum_{k dans le cône j} kernel[k] + bias. Même masque que fenetres -> N - N_bar = 0 si fenêtre constante.
     # Le cône k = 1-q_loc .. q_loc ne dépend que de q_loc (masque_cone, loss.py) : les noyaux sommés K_cum[q], q = 0..Q,
-    # se calculent une fois (sommes cumulées, (Q+1, 3, dv)) au lieu d'une somme sur la fenêtre par face
-    def constant_masque(self, c, masque):
+    # se calculent une fois (sommes cumulées, (Q+1, 3, dv)) au lieu d'une somme sur la fenêtre par face.
+    # Même lam que fenetres -> N - N_bar = 0 sur une fenêtre constante quel que soit lam. Masque plein : q_loc = Q, noyau entier
+    def constant_masque(self, c, masque, lam):
         kernel = self.lifting.variables["params"]["kernel"]   # (p+q+1, 3, dv), indice i = k + p
         bias   = self.lifting.variables["params"]["bias"]     # (dv,)
         S = jnp.concatenate([jnp.zeros_like(kernel[:1]), jnp.cumsum(kernel, axis=0)])   # S[i] = sum_{i' < i} kernel[i']
@@ -73,7 +78,7 @@ class stencil_conv1D(nn.Module):
         K_cum = S[self.p + q + 1] - S[jnp.maximum(self.p + 1 - q, 0)]   # (Q+1, 3, dv) : somme sur i = p+1-q .. p+q
         K_cum = K_cum.at[0].set(0.0)                                     # q = 0 : cône vide
         q_loc = jnp.sum(masque, axis=-1) // 2                            # le masque garde 2 q_loc cellules
-        return self._head(jnp.sum(c.T[:, :, None] * K_cum[q_loc], axis=1) + bias)
+        return self._head(jnp.sum(c.T[:, :, None] * K_cum[q_loc], axis=1) + lam[:, None] * self.k_lam + bias)
 
 
-model = stencil_conv1D(activation=nn.gelu, dv=300, n_blocks=3)   # dv >= 3*(P+Q+1) = 156 : plus de directions de la fenêtre invisibles au lifting
+model = stencil_conv1D(activation=nn.gelu, dv=200, n_blocks=6)   # dv >= 3*(P+Q+1) = 156 : plus de directions de la fenêtre invisibles au lifting
