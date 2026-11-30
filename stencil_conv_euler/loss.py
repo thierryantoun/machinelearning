@@ -104,7 +104,7 @@ def predict_F_local(params, U0):
     # N_bar sur la fenêtre constante (wb, ..., wb) masquée par le même cône -> N = N_bar si fenêtre constante
     N_bar  = model.apply(params, wb / ech, masque, method=stencil_conv1D.constant_masque)
     ech_F  = jnp.stack([R * V, R * V**2, R * V**3])          # échelles des flux de masse, quantité de mouvement, énergie
-    return flux(wb_L, wb_R) + ech_F * lambda_loc * (N - N_bar)
+    return flux(wb_L, wb_R) + ech_F * (lambda_loc/LAMBDA) * (N - N_bar)
 
 
 # durée d'un bloc : T = LAMBDA * dx / V, quelle que soit la grille de U
