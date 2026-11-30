@@ -2,7 +2,7 @@ import jax
 import jax.numpy as jnp
 import optax
 from network import model, stencil_conv1D
-from network_parameters import a, cfl, SOLVER, MODEL, n, lambda_hf, lambda_phys, lambda_pos, EPS_POS, EPS_Q, PHYS_NORM, LAMBDA, P, Q, MARGE, MASQUE_LOCAL, ECRETAGE
+from network_parameters import a, cfl, SOLVER, MODEL, n, lambda_hf, lambda_phys, lambda_pos, EPS_POS, EPS_Q, PHYS_NORM, LAMBDA, P, Q, MARGE
 
 if SOLVER == "advection":
     from advection_solver import advection_solver as _solver
@@ -53,16 +53,6 @@ def masque_cone(U):
     q_loc = jnp.clip(jnp.ceil(lambda_loc + MARGE), 1, Q).astype(jnp.int32)
     return (K_FEN[None, :] >= 1 - q_loc[:, None]) & (K_FEN[None, :] <= q_loc[:, None])
 
-# poids doux du cône local, (n, P+Q+1) : cellule à la distance d = k (k >= 1, à droite) ou 1 - k (k <= 0, à gauche)
-# de la face j+1/2, atteinte par l'onde si d - 1 < lambda_loc. omega = 1 sur le cône d - 1 <= lambda_loc + MARGE, puis
-# décroissance en cosinus jusqu'à 0 juste après le bord de la fenêtre (d - 1 = Q) : continu en lambda_loc et au bord,
-# pas de coupure nette. Faces les plus rapides (lambda_loc + MARGE ~ Q) : décroissance sur moins d'une cellule
-def poids_cone(lam):
-    d = jnp.where(K_FEN >= 1, K_FEN, 1 - K_FEN)                                     # (P+Q+1,) 1, 2, ... de part et d'autre
-    s = LAMBDA * lam[:, None] + MARGE                                               # (n, 1) fin du cône plein
-    t = jnp.clip((d[None, :] - 1 - s) / jnp.maximum(Q - s, 1e-6), 0.0, 1.0)
-    return 0.5 * (1.0 + jnp.cos(jnp.pi * t))                                         # vaut exactement 1 sur le cône (t = 0)
-
 # V_loc = max de |u| + c et R_loc = max de rho sur le cône local de chaque face, (n,) chacun
 def V_R_loc(U, masque):
     idx = indices_fenetres(U.shape[-1])
@@ -92,32 +82,29 @@ def predict_F(params, U0):
     return consistance + N - N_bar
 
 
-# Euler, flux par face j+1/2 : F = flux(wb_L, wb_R) + (R V, R V², R V³)_loc * (N[omega w_loc, lam] - N[omega wb_loc, lam]).
-# lam = lambda_loc / LAMBDA en entrée du réseau. MASQUE_LOCAL : poids doux omega du cône (poids_cone) sur les entrées du
-# réseau et les moyennes wb, wb_L, wb_R, échelles (V_loc, R_loc) sur le cône plein omega = 1 ; sinon omega = 1, fenêtre entière.
+# Euler, flux par face j+1/2 : F = flux(wb_L, wb_R) + (R V, R V², R V³)_loc * (N[w_loc] - N[wb_loc]).
+# Cône k = -p_loc .. q_loc, q_loc = ceil(lambda_loc + MARGE) (masque_cone), coupure nette : entrées du réseau à 0 hors du
+# cône, échelles (V_loc, R_loc) et moyennes wb, wb_L, wb_R sur le cône.
 # U0 et F dans les unités de U0 (normalisation globale du bloc) ; fenêtre constante -> N = N_bar -> F = f(wb)
 def predict_F_local(params, U0):
     idx    = indices_fenetres(U0.shape[-1])
-    a      = vitesses(U0)
-    lam    = jnp.max(a[idx], axis=-1) / jnp.max(a)          # (n,) lambda_loc / LAMBDA, sur la fenêtre entière, dans ]0, 1]
-    omega  = poids_cone(lam) if MASQUE_LOCAL else jnp.ones(idx.shape)   # (n, P+Q+1) poids doux du cône
-    V, R   = V_R_loc(U0, omega >= 1.0)                       # (n,) chacun, sur le cône plein lambda_loc + MARGE (omega = 1)
+    masque = masque_cone(U0)                                 # (n, P+Q+1)
+    V, R   = V_R_loc(U0, masque) # (n,) chacun, sur le cône
+    lambda_loc = LAMBDA * V / jnp.max(vitesses(U0))          # (n,) nombre de cellules parcourues par l'onde locale la plus rapide pendant le bloc
     ech    = jnp.stack([R, R * V, R * V**2])                 # (3, n) échelles de (rho, m, E) par face
     W      = U0[:, idx]                                      # (3, n, P+Q+1) fenêtres maximales
-    om_L   = omega * (K_FEN <= 0)                            # à gauche de la face (j, j-1, ...)
-    om_R   = omega * (K_FEN >= 1)                            # à droite (j+1, j+2, ...)
-    wb     = jnp.sum(W * omega, axis=-1) / jnp.sum(omega, axis=-1)   # moyennes pondérées par omega
-    wb_L   = jnp.sum(W * om_L,  axis=-1) / jnp.sum(om_L,  axis=-1)
-    wb_R   = jnp.sum(W * om_R,  axis=-1) / jnp.sum(om_R,  axis=-1)
-    # normalisation par les échelles de la face, écrêtage doux s tanh(w / s) (~ w dans le cône, borné à s pour les valeurs
-    # hors cône très grandes, blast ~1e4), puis poids omega : 1 jusqu'à lambda_loc + MARGE, -> 0 en douceur jusqu'au bord
-    ecrete = lambda w: ECRETAGE * jnp.tanh(w / ECRETAGE)
-    W_loc  = ecrete(W / ech[:, :, None]) * omega             # (3, n, P+Q+1)
-    W_bar  = ecrete(wb / ech)[:, :, None] * omega            # fenêtre constante (wb, ..., wb), mêmes écrêtage et poids
-    N      = model.apply(params, jnp.transpose(W_loc, (1, 2, 0)), lam, method=stencil_conv1D.fenetres)
-    N_bar  = model.apply(params, jnp.transpose(W_bar, (1, 2, 0)), lam, method=stencil_conv1D.fenetres)   # même réseau -> N = N_bar si fenêtre constante
+    M      = masque.astype(U0.dtype)
+    M_L    = M * (K_FEN <= 0)                                # j-p_loc .. j, à gauche de la face
+    M_R    = M * (K_FEN >= 1)                                # j+1 .. j+q_loc, à droite
+    wb     = jnp.sum(W * M,   axis=-1) / jnp.sum(M,   axis=-1)
+    wb_L   = jnp.sum(W * M_L, axis=-1) / jnp.sum(M_L, axis=-1)
+    wb_R   = jnp.sum(W * M_R, axis=-1) / jnp.sum(M_R, axis=-1)
+    W_loc  = W / ech[:, :, None] * M                         # normalisées par les échelles du cône (ordre 1), 0 hors du cône
+    N      = model.apply(params, jnp.transpose(W_loc, (1, 2, 0)), method=stencil_conv1D.fenetres)
+    # N_bar sur la fenêtre constante (wb, ..., wb) masquée par le même cône -> N = N_bar si fenêtre constante
+    N_bar  = model.apply(params, wb / ech, masque, method=stencil_conv1D.constant_masque)
     ech_F  = jnp.stack([R * V, R * V**2, R * V**3])          # échelles des flux de masse, quantité de mouvement, énergie
-    return flux(wb_L, wb_R) + ech_F * (N - N_bar)
+    return flux(wb_L, wb_R) + ech_F * lambda_loc * (N - N_bar)
 
 
 # durée d'un bloc : T = LAMBDA * dx / V, quelle que soit la grille de U
