@@ -27,6 +27,7 @@ Q          = math.ceil(LAMBDA + MARGE)
 P          = Q - 1
 MASQUE_LOCAL = True    # True : V_loc, R_loc et moyennes wb, wb_L, wb_R du flux de base sur le cône selon lambda_loc ; False : sur la fenêtre
                        # entière. Dans les deux cas le réseau voit toute la fenêtre, avec lambda_loc / LAMBDA en entrée
+ECRETAGE   = 10.0      # entrées normalisées du réseau passées par s tanh(w / s) : identité pour |w| << s, bornées à s (cellules hors cône)
 batch_size = 1024
 nb_epoch   = 200   # plafond de sécurité par run (compté depuis l'epoch de reprise) : l'arrêt normal vient de MIN_LR (training.py)
 n_batches  = N_TRAIN // batch_size
