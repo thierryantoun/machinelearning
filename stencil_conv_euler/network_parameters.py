@@ -16,15 +16,17 @@ T          = 0.1  # temps physique final des rollouts à pas CFL adaptatif (test
 cfl        = 0.5
 a          = 1.0      # vitesse pour l'advection
 x          = jnp.linspace(0, 1, n, endpoint=False)
-LAMBDA     = 1             # lambda = T * V / dx fixé, en cellules : l'onde la plus rapide parcourt LAMBDA cellules par bloc
+LAMBDA     = 5             # lambda = T * V / dx fixé, en cellules : l'onde la plus rapide parcourt LAMBDA cellules par bloc
 
 # Taille de la fenêtre (cône de dépendance, §3.4 du doc), fixe car l'entrée et la sortie du
 # réseau en dépendent. V n'est exact qu'au début du bloc : MARGE, en cellules, s'ajoute à LAMBDA
 # pour couvrir la distance réellement parcourue pendant le bloc (mesurée par mesure_Q.py : MARGE = Q conseillé - LAMBDA).
 # Fenêtre de 2Q cellules : Q à gauche de la face (j-P..j) et Q à droite. LAMBDA=26, MARGE=6 -> P=31, Q=32 (64 cellules)
-MARGE      = 10.0
+MARGE      = 4
 Q          = math.ceil(LAMBDA + MARGE)
 P          = Q - 1
+MASQUE_LOCAL = True    # True : V_loc, R_loc et moyennes wb, wb_L, wb_R du flux de base sur le cône selon lambda_loc ; False : sur la fenêtre
+                       # entière. Dans les deux cas le réseau voit toute la fenêtre, avec lambda_loc / LAMBDA en entrée
 batch_size = 1024
 nb_epoch   = 200   # plafond de sécurité par run (compté depuis l'epoch de reprise) : l'arrêt normal vient de MIN_LR (training.py)
 n_batches  = N_TRAIN // batch_size
