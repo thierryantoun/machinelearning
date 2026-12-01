@@ -91,6 +91,26 @@ chrono("  réseau N (fenetres)", reseau_N, W_loc, flop=flop_fwd_reseau / 2)
 chrono("  réseau N_bar (constant_masque)", reseau_Nbar, c, masque, flop=flop_fwd_reseau / 2)
 chrono("gradient du réseau N seul", grad_N, params, W_loc, flop=1.5 * flop_fwd_reseau)
 
+# apprentissage en ligne : coût de la génération d'un batch neuf (CI + 1 bloc du vrai solveur) à chaque pas
+gen_ci     = jax.jit(lambda k: jax.vmap(generate_initial_data_euler)(random.split(k, batch_size)))
+gen_solv   = jax.jit(jax.vmap(lambda u: euler_solver(u, T_bloc(u))[0]))
+gen_batch  = jax.jit(lambda k: (lambda u: (u, jax.vmap(lambda v: euler_solver(v, T_bloc(v))[0])(u)))(
+                 jax.vmap(generate_initial_data_euler)(random.split(k, batch_size))))
+
+@jax.jit
+def pas_en_ligne(params, opt_state, k):   # génération + pas d'entraînement dans le même programme compilé
+    u0, uf = gen_batch(k)
+    return train_step(params, opt_state, u0, uf)
+
+k_gen = random.PRNGKey(3)
+print(f"\nApprentissage en ligne (batch neuf de {batch_size} à chaque pas) :")
+t_ci   = chrono("  génération des CI", gen_ci, k_gen)
+t_solv = chrono("  1 bloc du vrai solveur (cibles)", gen_solv, gen_ci(k_gen))
+t_gen  = chrono("  génération complète (CI + solveur)", gen_batch, k_gen)
+t_enl  = chrono("pas en ligne (génération + train_step)", pas_en_ligne, params, opt_state, k_gen)
+print(f"  -> génération = {100 * t_gen / t_step:.0f} % d'un train_step ; pas en ligne {1e3 * t_enl:.2f} ms "
+      f"contre {1e3 * t_step:.2f} ms (surcoût {100 * (t_enl / t_step - 1):.0f} %)")
+
 # epoch en scan, comme run_epoch : détecte un surcoût du scan ou de l'indexation du jeu
 n_b = N_BENCH // batch_size
 
