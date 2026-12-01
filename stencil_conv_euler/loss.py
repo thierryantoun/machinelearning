@@ -82,15 +82,16 @@ def predict_F(params, U0):
     return consistance + N - N_bar
 
 
-# Euler, flux par face j+1/2 : F = flux(wb_L, wb_R) + (R V, R V², R V³)_loc * (N[w_loc] - N[wb_loc]).
+# Euler, flux par face j+1/2 : F = flux(wb_L, wb_R) + (R V, R V², R V³)_loc * (N[w_loc, lam] - N[wb_loc, lam]).
 # Cône k = -p_loc .. q_loc, q_loc = ceil(lambda_loc + MARGE) (masque_cone), coupure nette : entrées du réseau à 0 hors du
-# cône, échelles (V_loc, R_loc) et moyennes wb, wb_L, wb_R sur le cône.
-# U0 et F dans les unités de U0 (normalisation globale du bloc) ; fenêtre constante -> N = N_bar -> F = f(wb)
+# cône, échelles (V_loc, R_loc) et moyennes wb, wb_L, wb_R sur le cône. lam = lambda_loc / LAMBDA conditionne le réseau
+# (FiLM : biais b + k_lam * lam du lifting et de chaque bloc). U0 et F dans les unités de U0 (normalisation globale du bloc) ;
+# fenêtre constante -> N = N_bar -> F = f(wb)
 def predict_F_local(params, U0):
     idx    = indices_fenetres(U0.shape[-1])
     masque = masque_cone(U0)                                 # (n, P+Q+1)
     V, R   = V_R_loc(U0, masque) # (n,) chacun, sur le cône
-    lambda_loc = LAMBDA * V / jnp.max(vitesses(U0))          # (n,) nombre de cellules parcourues par l'onde locale la plus rapide pendant le bloc
+    lam    = V / jnp.max(vitesses(U0))                       # (n,) lambda_loc / LAMBDA dans ]0, 1], V_loc sur le cône
     ech    = jnp.stack([R, R * V, R * V**2])                 # (3, n) échelles de (rho, m, E) par face
     W      = U0[:, idx]                                      # (3, n, P+Q+1) fenêtres maximales
     M      = masque.astype(U0.dtype)
@@ -100,11 +101,11 @@ def predict_F_local(params, U0):
     wb_L   = jnp.sum(W * M_L, axis=-1) / jnp.sum(M_L, axis=-1)
     wb_R   = jnp.sum(W * M_R, axis=-1) / jnp.sum(M_R, axis=-1)
     W_loc  = W / ech[:, :, None] * M                         # normalisées par les échelles du cône (ordre 1), 0 hors du cône
-    N      = model.apply(params, jnp.transpose(W_loc, (1, 2, 0)), method=stencil_conv1D.fenetres)
-    # N_bar sur la fenêtre constante (wb, ..., wb) masquée par le même cône -> N = N_bar si fenêtre constante
-    N_bar  = model.apply(params, wb / ech, masque, method=stencil_conv1D.constant_masque)
+    N      = model.apply(params, jnp.transpose(W_loc, (1, 2, 0)), lam, method=stencil_conv1D.fenetres)
+    # N_bar sur la fenêtre constante (wb, ..., wb) masquée par le même cône, même lam -> N = N_bar si fenêtre constante
+    N_bar  = model.apply(params, wb / ech, masque, lam, method=stencil_conv1D.constant_masque)
     ech_F  = jnp.stack([R * V, R * V**2, R * V**3])          # échelles des flux de masse, quantité de mouvement, énergie
-    return flux(wb_L, wb_R) + ech_F * (lambda_loc/LAMBDA) * (N - N_bar)
+    return flux(wb_L, wb_R) + ech_F * (N - N_bar)
 
 
 # durée d'un bloc : T = LAMBDA * dx / V, quelle que soit la grille de U
