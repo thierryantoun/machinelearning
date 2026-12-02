@@ -11,7 +11,7 @@ import optax
 import pickle
 import math
 from network_parameters import (
-    MODEL, N_TRAJ, MULTIPLE_STEPS, N_TRAIN, batch_size, nb_epoch, x, SOLVER, NEW_STAGE, LAMBDA, a, P, Q,
+    MODEL, PAS_PAR_EPOCH, N_VAL_TRAJ, MULTIPLE_STEPS, batch_size, nb_epoch, x, SOLVER, NEW_STAGE, LAMBDA, a, P, Q,
     ONPOLICY_ENABLED, ONPOLICY_TRAJ, ONPOLICY_MAX_STEPS, ONPOLICY_DEPTHS_PER_TRAJ, ONPOLICY_REGEN_EVERY,
     EPS_ADMISSIBLE,
 )
@@ -42,7 +42,6 @@ key_init, key_train, key_val = random.split(key, 3)
 # lambda = T * V / dx est fixé : chaque bloc dure T = T_bloc(u),
 # calculé par état dans generate_trajectory ci-dessous.
 
-N_VAL_TRAJ = max(1, N_TRAJ // 5)
 N_VAL      = N_VAL_TRAJ * MULTIPLE_STEPS
 
 # calcul stencil max sur tout le jeu de données pour savoir quelles valeurs prendre pour p et q
@@ -54,8 +53,10 @@ def wave_speeds(U, V):
 
 def generate_trajectory(key):
     "Trajectoire de MULTIPLE_STEPS blocs en vraies valeurs, chacun integre sur T = T_bloc(u)."
-    u0 = generate_initial_data_euler(key)
+    return trajectoire(generate_initial_data_euler(key))
 
+def trajectoire(u0):
+    "MULTIPLE_STEPS blocs du vrai solveur depuis l'état u0 (3, n)."
     def run_chunk(u, _):
         V = V_max(u)
         T = T_bloc(u)
@@ -148,7 +149,7 @@ def print_memoire(etiquette):
     if "bytes_limit" in mem:
         print(f"  Mémoire GPU ({etiquette}) : pic {mem['peak_bytes_in_use'] / 2**30:.2f} Go / {mem['bytes_limit'] / 2**30:.2f} Go "
               f"({100 * mem['peak_bytes_in_use'] / mem['bytes_limit']:.1f} %), en cours {mem['bytes_in_use'] / 2**30:.2f} Go, "
-              f"batch_size={batch_size}, N_TRAJ={N_TRAJ}")
+              f"batch_size={batch_size}, N_VAL_TRAJ={N_VAL_TRAJ}")
 
 
 # génération par morceaux : le solveur vmappé sur toutes les trajectoires d'un coup a des temporaires ~ N_TRAJ
@@ -164,31 +165,41 @@ def generate_trajectories(keys):
 
 key_train, key_traj_train, key_traj_val = random.split(key_train, 3)
 
-u0s_traj, u_finals_traj, ts_traj, speeds_traj = generate_trajectories(keys_non_constantes(key_traj_train, N_TRAJ))
-u0s_training      = u0s_traj.reshape(-1, 3, x.shape[0])
-u_finals_training = u_finals_traj.reshape(-1, 3, x.shape[0])
-ts_training       = ts_traj.reshape(-1)   # T_bloc(u), varie selon l'état, garde juste pour verification/log
+# Apprentissage en ligne : pas de jeu d'entraînement stocké. Chaque pas génère un batch neuf (batch_size paires :
+# batch_size // MULTIPLE_STEPS CI, MULTIPLE_STEPS blocs du vrai solveur chacune), l'utilise une fois et le jette.
+# Une "epoch" = PAS_PAR_EPOCH pas : unité des logs, du cosine, des checkpoints.
+# CI entièrement constantes (rho, m et E constants : loss nulle, aucun signal) écartées comme keys_non_constantes : on tire
+# 2x plus de CI et on garde les premières non constantes (taille fixe sous jit). Validation : jeu fixe généré une fois.
+assert batch_size % MULTIPLE_STEPS == 0, "batch_size doit être un multiple de MULTIPLE_STEPS"
+assert not ONPOLICY_ENABLED, "on-policy pas encore adapté à l'apprentissage en ligne"
+
+def generate_batch(key):
+    "Batch neuf de batch_size paires (u0, u_final), (batch_size, 3, n) chacune, sans CI constante."
+    n_ci = batch_size // MULTIPLE_STEPS
+    cis  = jax.vmap(generate_initial_data_euler)(random.split(key, 2 * n_ci))          # (2 n_ci, 3, n)
+    ok   = jnp.any(jnp.max(cis, axis=-1) - jnp.min(cis, axis=-1) > 0, axis=1)           # au moins une variable non constante
+    cis  = cis[jnp.nonzero(ok, size=n_ci, fill_value=jnp.argmax(ok))[0]]                # (n_ci, 3, n) ; manque : 1re non constante
+    u0s, ufs, _, _ = jax.vmap(trajectoire)(cis)
+    return u0s.reshape(-1, 3, x.shape[0]), ufs.reshape(-1, 3, x.shape[0])
 
 u0s_traj_val, u_finals_traj_val, ts_traj_val, speeds_traj_val = generate_trajectories(keys_non_constantes(key_traj_val, N_VAL_TRAJ))
 u0s_validation      = u0s_traj_val.reshape(-1, 3, x.shape[0])
 u_finals_validation = u_finals_traj_val.reshape(-1, 3, x.shape[0])
 ts_validation       = ts_traj_val.reshape(-1)
-print_memoire("après génération des données")
+print_memoire("après génération de la validation")
 
-
-
-a_min = float(jnp.minimum(jnp.min(speeds_traj[0]), jnp.min(speeds_traj_val[0])))
-a_max = float(jnp.maximum(jnp.max(speeds_traj[1]), jnp.max(speeds_traj_val[1])))
+a_min = float(jnp.min(speeds_traj_val[0]))
+a_max = float(jnp.max(speeds_traj_val[1]))
 cellules = math.ceil(max(-a_min, a_max) * LAMBDA)   # estimation grossière (vitesse de fin de bloc sur tout le bloc) ; mesure_Q.py est plus précis
-print(f"Vitesses normalisées en fin de bloc : a_min={a_min:.4f}, a_max={a_max:.4f}, lambda={LAMBDA:g} "
+print(f"Vitesses normalisées en fin de bloc (validation) : a_min={a_min:.4f}, a_max={a_max:.4f}, lambda={LAMBDA:g} "
       f"-> {cellules} cellules de chaque côté, MARGE={cellules - LAMBDA:g} cellules (réseau : Q={Q})")
 
-assert u0s_training.shape[0] == N_TRAIN
-n_batches     = max(1, N_TRAIN // batch_size)
+n_batches     = PAS_PAR_EPOCH
 n_batches_val = max(1, N_VAL // batch_size)
+print(f"Apprentissage en ligne : {n_batches} pas par epoch x {batch_size} paires neuves = {n_batches * batch_size} paires par epoch")
 
 # Diagnostic : la durée des blocs T = T_bloc(u) varie selon l'état ; c'est T * V / dx qui est fixe.
-print(f"T_batch: min={ts_training.min():.6f}, max={ts_training.max():.6f}, mean={ts_training.mean():.6f}")
+print(f"T_batch (validation): min={ts_validation.min():.6f}, max={ts_validation.max():.6f}, mean={ts_validation.mean():.6f}")
 print(f"dx = {dx:.6f}")
 print(f"T * V / dx (facteur d'amplification, fixe) : {LAMBDA:.2f}")
 
@@ -213,24 +224,30 @@ def set_lr(opt_state, lr):
 
 
 @partial(jax.jit, static_argnames=("n_batches_epoch",))
-def run_epoch(params, opt_state, perm, u0s_epoch, u_finals_epoch, n_batches_epoch):
-    """Une epoch entière compilée en un seul scan au lieu d'une boucle Python
-    dispatchant train_step batch par batch : ça évite un aller-retour
-    host/device par batch (kernel-launch overhead), qui dominait le temps
-    sur H100 vu la taille des batches."""
-    idx_batches = perm[: n_batches_epoch * batch_size].reshape(n_batches_epoch, batch_size)
-
-    def body(carry, idx):
+def run_epoch(params, opt_state, key, n_batches_epoch):
+    """Une epoch entière compilée en un seul scan (pas d'aller-retour host/device par batch).
+    En ligne : chaque pas génère son batch neuf (generate_batch, clé propre) puis fait le pas d'entraînement."""
+    def body(carry, k):
         params, opt_state = carry
-        params, opt_state = train_step(
-            params, opt_state, u0s_epoch[idx], u_finals_epoch[idx]
-        )
-        return (params, opt_state), None
+        u0s, ufs = generate_batch(k)
+        return train_step(params, opt_state, u0s, ufs), None
 
-    (params, opt_state), _ = jax.lax.scan(
-        body, (params, opt_state), idx_batches
-    )
+    (params, opt_state), _ = jax.lax.scan(body, (params, opt_state), random.split(key, n_batches_epoch))
     return params, opt_state
+
+
+_generate_batch_jit = jax.jit(generate_batch)
+
+def eval_losses_en_ligne(params, key, n_batches_eval):
+    "Moyenne des métriques de loss_fn sur n_batches_eval batches neufs (suivi de la loss d'entraînement en ligne)."
+    totals = None
+    for i in range(n_batches_eval):
+        u0s, ufs = _generate_batch_jit(random.fold_in(key, i))
+        _, aux = loss_fn(params, u0s, ufs)
+        totals = {k: 0.0 for k in aux} if totals is None else totals
+        for k, v in aux.items():
+            totals[k] += v
+    return {k: v / n_batches_eval for k, v in totals.items()}
 
 
 IC_NOMS = ["sinus", "gaussiennes", "polynomes", "constante", "rampe",
@@ -332,16 +349,13 @@ else:
     best_params = params
     epochs_no_improve = 0
     lr_current = PEAK_LR
-    loss0, _ = loss_fn(params, u0s_training[:batch_size], u_finals_training[:batch_size])
+    loss0, _ = loss_fn(params, *_generate_batch_jit(key_traj_train))
     print(f"[init] loss={loss0:.6f}")
 
 if ONPOLICY_ENABLED:
     print(f"Model-in-the-loop actif : {ONPOLICY_TRAJ} trajectoires on-policy, "
           f"profondeur max {ONPOLICY_MAX_STEPS}, régénérées tous les {ONPOLICY_REGEN_EVERY} epoch(s).")
 
-u0s_epoch, u_finals_epoch = u0s_training, u_finals_training
-N_epoch = N_TRAIN
-n_batches_epoch = n_batches
 u0s_onpolicy = None   # dernières paires on-policy générées, pour le diagnostic
 
 # losses toutes les 10 epochs, écrasé à chaque training (colonnes séparées par des tabulations, pour tracer)
@@ -362,31 +376,16 @@ def lr_cosine(epoch):
     return MIN_LR + 0.5 * (lr_current - MIN_LR) * (1.0 + math.cos(math.pi * frac))
 
 for epoch in range(start_epoch, debut_stage + nb_epoch):   # nb_epoch : durée du stage (fin du cosine)
-    if ONPOLICY_ENABLED and epoch % ONPOLICY_REGEN_EVERY == 0:
-        key_train, key_onpolicy = random.split(key_train)
-        (u0s_onpolicy, u_finals_onpolicy, n_bad_onpolicy, n_valid_mean,
-         last_states_onpolicy, fail_onpolicy, ic_info_onpolicy) = generate_onpolicy_pairs(key_onpolicy, params)
-        n_bad_onpolicy = int(n_bad_onpolicy)
-        print(f"  epoch {epoch} : {n_bad_onpolicy}/{ONPOLICY_TRAJ} trajectoires on-policy deviennent "
-              f"non admissibles (rho ou p < {EPS_ADMISSIBLE:g}, ou NaN) avant {ONPOLICY_MAX_STEPS} pas (tronquées avant), "
-              f"états valides moyens : {float(n_valid_mean):.1f}/{ONPOLICY_MAX_STEPS + 1}.")
-        u0s_epoch      = jnp.concatenate([u0s_training, u0s_onpolicy], axis=0)
-        u_finals_epoch = jnp.concatenate([u_finals_training, u_finals_onpolicy], axis=0)
-        N_epoch         = u0s_epoch.shape[0]
-        n_batches_epoch = max(1, N_epoch // batch_size)
-
+    # (on-policy : à réintégrer dans la génération en ligne ; désactivé, cf. assert plus haut)
     lr_epoch = lr_cosine(epoch)
     opt_state = set_lr(opt_state, lr_epoch)
 
-    key_train, subkey = random.split(key_train)
-    perm = random.permutation(subkey, N_epoch)
-    params, opt_state = run_epoch(
-        params, opt_state, perm, u0s_epoch, u_finals_epoch, n_batches_epoch
-    )
+    # clé propre à l'epoch (fold_in) : une reprise à l'epoch k régénère d'autres batchs que l'epoch 0, jamais les mêmes
+    params, opt_state = run_epoch(params, opt_state, random.fold_in(key_traj_train, epoch), n_batches)
 
     if epoch % 10 == 0:
-        # Évaluation par batches au lieu du dataset complet
-        metrics_train = eval_losses(params, u0s_training, u_finals_training, n_batches)
+        # train : batchs neufs (autant que la validation) ; val : jeu fixe
+        metrics_train = eval_losses_en_ligne(params, random.fold_in(key_val, epoch), n_batches_val)
         metrics_val   = eval_losses(params, u0s_validation, u_finals_validation, n_batches_val)
         loss_train = metrics_train["loss"]
         loss_val   = metrics_val["loss"]
