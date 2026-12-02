@@ -212,11 +212,16 @@ def _termes_par_ci(params, u0, uf):
 
 termes_par_ci = jax.jit(jax.vmap(_termes_par_ci, in_axes=(None, 0, 0)))
 
+# Garde-fou : si la loss ou un gradient n'est pas fini (batch pathologique rare de l'apprentissage en ligne), la mise à jour
+# est sautée (paramètres et état de l'optimiseur inchangés) au lieu de rendre tous les paramètres NaN pour toujours.
+# Renvoie aussi saute (0 ou 1) pour compter ces pas dans les logs.
 def make_train_step(optimizer):
     @jax.jit
     def train_step(params, opt_state, u0s_batch, u_finals_batch):
-        grads, _ = jax.grad(loss_fn, has_aux=True)(params, u0s_batch, u_finals_batch)
+        (loss, _), grads = jax.value_and_grad(loss_fn, has_aux=True)(params, u0s_batch, u_finals_batch)
+        fini = jnp.isfinite(loss) & jnp.all(jnp.array([jnp.all(jnp.isfinite(g)) for g in jax.tree_util.tree_leaves(grads)]))
         updates, new_opt_state = optimizer.update(grads, opt_state, params)
-        params = optax.apply_updates(params, updates)
-        return params, new_opt_state
+        new_params = optax.apply_updates(params, updates)
+        garder = lambda nouveau, ancien: jax.tree_util.tree_map(lambda a, b: jnp.where(fini, a, b), nouveau, ancien)
+        return garder(new_params, params), garder(new_opt_state, opt_state), (~fini).astype(jnp.int32)
     return train_step

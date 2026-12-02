@@ -10,6 +10,7 @@ from jax import random
 import optax
 import pickle
 import math
+import numpy as np
 from network_parameters import (
     MODEL, PAS_PAR_EPOCH, N_VAL_TRAJ, MULTIPLE_STEPS, batch_size, nb_epoch, x, SOLVER, NEW_STAGE, LAMBDA, a, P, Q,
     ONPOLICY_ENABLED, ONPOLICY_TRAJ, ONPOLICY_MAX_STEPS, ONPOLICY_DEPTHS_PER_TRAJ, ONPOLICY_REGEN_EVERY,
@@ -230,14 +231,17 @@ def set_lr(opt_state, lr):
 @partial(jax.jit, static_argnames=("n_batches_epoch",))
 def run_epoch(params, opt_state, key, n_batches_epoch):
     """Une epoch entière compilée en un seul scan (pas d'aller-retour host/device par batch).
-    En ligne : chaque pas génère son batch neuf (generate_batch, clé propre) puis fait le pas d'entraînement."""
+    En ligne : chaque pas génère son batch neuf (generate_batch, clé propre) puis fait le pas d'entraînement.
+    Renvoie aussi, pour chaque pas, saute (1 si loss ou gradient non fini, mise à jour sautée) et la clé de son batch,
+    pour pouvoir regénérer et examiner un batch pathologique."""
     def body(carry, k):
         params, opt_state = carry
         u0s, ufs = generate_batch(k)
-        return train_step(params, opt_state, u0s, ufs), None
+        params, opt_state, saute = train_step(params, opt_state, u0s, ufs)
+        return (params, opt_state), (saute, k)
 
-    (params, opt_state), _ = jax.lax.scan(body, (params, opt_state), random.split(key, n_batches_epoch))
-    return params, opt_state
+    (params, opt_state), (sautes, cles) = jax.lax.scan(body, (params, opt_state), random.split(key, n_batches_epoch))
+    return params, opt_state, sautes, cles
 
 
 _generate_batch_jit = jax.jit(generate_batch)
@@ -364,6 +368,10 @@ u0s_onpolicy = None   # dernières paires on-policy générées, pour le diagnos
 
 # losses toutes les 10 epochs, écrasé à chaque training (colonnes séparées par des tabulations, pour tracer)
 LOSS_LOG_PATH = "losses.txt"
+# pas sautés (loss ou gradient non fini) : epoch, indice du pas, clé du batch (regénérable par generate_batch)
+SAUTES_PATH = "pas_sautes.txt"
+open(SAUTES_PATH, "w").close()
+n_sautes_total = 0
 loss_log = open(LOSS_LOG_PATH, "w")
 
 # warmup au début d'un entraînement neuf ou d'un nouveau stage ; pas de warmup pour une simple reprise
@@ -385,7 +393,13 @@ for epoch in range(start_epoch, debut_stage + nb_epoch):   # nb_epoch : durée d
     opt_state = set_lr(opt_state, lr_epoch)
 
     # clé propre à l'epoch (fold_in) : une reprise à l'epoch k régénère d'autres batchs que l'epoch 0, jamais les mêmes
-    params, opt_state = run_epoch(params, opt_state, random.fold_in(key_traj_train, epoch), n_batches)
+    params, opt_state, sautes, cles = run_epoch(params, opt_state, random.fold_in(key_traj_train, epoch), n_batches)
+    sautes = np.asarray(sautes)
+    if sautes.any():   # batchs à loss ou gradient non fini : mise à jour sautée ; clés gardées pour regénérer le batch
+        n_sautes_total += int(sautes.sum())
+        with open(SAUTES_PATH, "a") as f:
+            for i in np.nonzero(sautes)[0]:
+                f.write(f"{epoch}\t{i}\t{' '.join(str(v) for v in np.asarray(cles[i]).ravel())}\n")
 
     if epoch % 10 == 0:
         # train : batchs neufs (autant que la validation) ; val : jeu fixe
@@ -413,6 +427,8 @@ for epoch in range(start_epoch, debut_stage + nb_epoch):   # nb_epoch : durée d
               f" | lr={lr_epoch:.2e}")
         print_non_physique(params, u0s_validation, n_batches_val, "Val")
         print_memoire(f"epoch {epoch}")
+        if n_sautes_total:
+            print(f"  ⚠ {n_sautes_total} pas sautés depuis le début (loss ou gradient non fini), clés dans {SAUTES_PATH}")
         if loss_log.tell() == 0:   # en-tête à la 1re écriture : noms des métriques renvoyées par loss_fn
             loss_log.write("\t".join(["epoch"] + [f"train_{k}" for k in metrics_train] + [f"val_{k}" for k in metrics_val] + ["lr"]) + "\n")
         loss_log.write("\t".join([str(epoch)] + [f"{float(v):.8e}" for v in [*metrics_train.values(), *metrics_val.values(), lr_epoch]]) + "\n")

@@ -117,7 +117,7 @@ n_b = N_BENCH // batch_size
 @jax.jit
 def epoch(params, opt_state, perm, u0s, ufs):   # jeu passé en argument comme dans run_epoch (pas en constante)
     def body(carry, idx):
-        return train_step(*carry, u0s[idx], ufs[idx]), None
+        return train_step(*carry, u0s[idx], ufs[idx])[:2], None   # [:2] : sans l'indicateur de pas sauté
     return jax.lax.scan(body, (params, opt_state), perm[: n_b * batch_size].reshape(n_b, batch_size))[0]
 
 perm = random.permutation(random.PRNGKey(2), N_BENCH)
