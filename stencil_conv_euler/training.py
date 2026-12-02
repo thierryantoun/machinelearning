@@ -16,6 +16,7 @@ from network_parameters import (
     EPS_ADMISSIBLE,
 )
 from initial_data import generate_initial_data, generate_initial_data_euler, ic_types_euler, keys_non_constantes
+from cas_difficiles import generer_validation, FAMILLES
 from euler_solver import primitives, gamma
 from loss import model, loss_fn, make_train_step, predict_F, V_max, R_max, normalise, T_bloc, bloc
 from network_parameters import lambda_phys, lambda_hf
@@ -182,12 +183,15 @@ def generate_batch(key):
     u0s, ufs, _, _ = jax.vmap(trajectoire)(cis)
     return u0s.reshape(-1, 3, x.shape[0]), ufs.reshape(-1, 3, x.shape[0])
 
-u0s_traj_val, u_finals_traj_val, ts_traj_val, speeds_traj_val = generate_trajectories(keys_non_constantes(key_traj_val, N_VAL_TRAJ))
-u0s_validation      = u0s_traj_val.reshape(-1, 3, x.shape[0])
-u_finals_validation = u_finals_traj_val.reshape(-1, 3, x.shape[0])
-ts_validation       = ts_traj_val.reshape(-1)
+# validation = cas difficiles (blast, Riemann fort, proche du vide, collision de chocs ; cas_difficiles.py), fixe :
+# sélection des meilleurs paramètres sur ces cas. La loss "Train" (batchs neufs) suit la distribution d'entraînement
+u0s_validation, u_finals_validation, familles_validation = generer_validation(key_traj_val, N_VAL_TRAJ)
+ts_validation = jax.vmap(T_bloc)(u0s_validation)
 print_memoire("après génération de la validation")
+print(f"Validation : {u0s_validation.shape[0]} paires de cas difficiles, "
+      + ", ".join(f"{nom} {int(jnp.sum(familles_validation == i))}" for i, nom in enumerate(FAMILLES)))
 
+speeds_traj_val = jax.vmap(wave_speeds)(u_finals_validation, jax.vmap(V_max)(u0s_validation))
 a_min = float(jnp.min(speeds_traj_val[0]))
 a_max = float(jnp.max(speeds_traj_val[1]))
 cellules = math.ceil(max(-a_min, a_max) * LAMBDA)   # estimation grossière (vitesse de fin de bloc sur tout le bloc) ; mesure_Q.py est plus précis
@@ -195,7 +199,7 @@ print(f"Vitesses normalisées en fin de bloc (validation) : a_min={a_min:.4f}, a
       f"-> {cellules} cellules de chaque côté, MARGE={cellules - LAMBDA:g} cellules (réseau : Q={Q})")
 
 n_batches     = PAS_PAR_EPOCH
-n_batches_val = max(1, N_VAL // batch_size)
+n_batches_val = max(1, u0s_validation.shape[0] // batch_size)
 print(f"Apprentissage en ligne : {n_batches} pas par epoch x {batch_size} paires neuves = {n_batches * batch_size} paires par epoch")
 
 # Diagnostic : la durée des blocs T = T_bloc(u) varie selon l'état ; c'est T * V / dx qui est fixe.

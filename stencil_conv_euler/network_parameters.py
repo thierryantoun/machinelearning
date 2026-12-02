@@ -9,7 +9,7 @@ SOLVER = "euler"
 K          = 40   # nombre de fréquences des conditions initiales (initial_data.py), sans lien avec le réseau
 
 PAS_PAR_EPOCH  = 293     # apprentissage en ligne : pas d'entraînement par epoch, chacun sur batch_size paires neuves
-N_VAL_TRAJ     = 60000   # trajectoires du jeu de validation, fixe, généré une fois au début
+N_VAL_TRAJ     = 10000   # trajectoires du jeu de validation, fixe, généré une fois au début
 MULTIPLE_STEPS = 1# nombre de paires (u_k, u_{n_steps+k}) par trajectoire longue
 n          = 256
 T          = 0.1  # temps physique final des rollouts à pas CFL adaptatif (test.py)
