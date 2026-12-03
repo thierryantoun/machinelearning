@@ -12,11 +12,11 @@ import jax
 import jax.numpy as jnp
 from jax import random
 
-from network_parameters import N_TRAJ, MULTIPLE_STEPS, LAMBDA, Q, x
+from network_parameters import N_VAL_TRAJ, MULTIPLE_STEPS, LAMBDA, Q, x
 from initial_data import generate_initial_data_euler, keys_non_constantes
 from euler_solver import euler_solver, primitives, gamma
 
-N_CI    = int(sys.argv[1]) if len(sys.argv) > 1 else N_TRAJ + max(1, N_TRAJ // 5)   # défaut : train + val
+N_CI    = int(sys.argv[1]) if len(sys.argv) > 1 else N_VAL_TRAJ   # défaut : autant que la validation
 LAMBDAS = [float(l) for l in sys.argv[2:]] or [LAMBDA]
 CHUNK   = 10000
 n       = x.shape[0]
@@ -37,17 +37,11 @@ def dist_trajectoire(key, lam):
 
 _dist_chunk = jax.jit(jax.vmap(dist_trajectoire, in_axes=(0, None)))
 
-# mêmes clés que training.py (CI d'entraînement puis de validation)
+# N_CI CI non constantes de la distribution d'entraînement (apprentissage en ligne : pas de jeu fixe ; la validation
+# de training.py est un jeu de cas difficiles à part, cas_difficiles.py)
 key_train = random.split(random.PRNGKey(0), 3)[1]
 _, key_traj_train, key_traj_val = random.split(key_train, 3)
-# ne génère que N_CI CI : d'abord N_tr de l'entraînement, puis N_va de la validation. Les tirages ne sont
-# identiques à ceux de training.py qu'avec le défaut (N_CI = train + val) ; sinon, même distribution
-N_VAL = max(1, N_TRAJ // 5)
-N_tr  = min(N_CI, N_TRAJ)
-N_va  = min(N_CI - N_tr, N_VAL)
-keys  = keys_non_constantes(key_traj_train, N_tr)
-if N_va > 0:
-    keys = jnp.concatenate([keys, keys_non_constantes(key_traj_val, N_va)])
+keys  = keys_non_constantes(key_traj_val, N_CI)
 
 print(f"{keys.shape[0]} CI, {MULTIPLE_STEPS} bloc(s) par CI, n={n}, Q actuel (network_parameters) = {Q}")
 print("distance avec la vitesse physique max(|u| + c) (cône physique)")
