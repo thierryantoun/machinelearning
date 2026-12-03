@@ -14,10 +14,11 @@ class stencil_conv1D_block(nn.Module):
         return v + self.activation(self.W(v))
 
 class stencil_conv1D(nn.Module):
-    activation: callable
+    activation: callable   # activation des blocs denses (la projection reste linéaire)
     dv: int          # neurones du lifting au total (n_lift liftings de dv // n_lift) ; les blocs ont la largeur dv // n_lift
     n_blocks: int
     n_lift: int = 2  # nombre de liftings sommés
+    lift_activation: callable = nn.gelu   # activation en sortie de chaque lifting, avant la somme
     p: int = P   # points à gauche du point central
     q: int = Q   # points à droite
 
@@ -39,9 +40,9 @@ class stencil_conv1D(nn.Module):
     def _liftings(self):
         return [(l.variables["params"]["kernel"], l.variables["params"]["bias"]) for l in self.liftings]
 
-    # a : liste de n_lift parties linéaires (n, dv // n_lift) -> h = sum_l act(a_l)
+    # a : liste de n_lift parties linéaires (n, dv // n_lift) -> h = sum_l lift_act(a_l)
     def _somme(self, a):
-        return sum(self.activation(a_l) for a_l in a)
+        return sum(self.lift_activation(a_l) for a_l in a)
 
     # blocs puis projection : (n, dv // n_lift) -> (3, n). Commun à N et N_bar -> N - N_bar = 0 sur une fenêtre constante
     def _head(self, x):
@@ -76,4 +77,4 @@ class stencil_conv1D(nn.Module):
         return self._head(self._somme(a))
 
 
-model = stencil_conv1D(activation=nn.gelu, dv=640, n_blocks=8, n_lift=4)   # blocs de largeur dv // n_lift ; garder dv // n_lift >= 3*(P+Q+1)
+model = stencil_conv1D(activation=nn.gelu, dv=320, n_blocks=8, n_lift=4, lift_activation=nn.gelu)   # blocs de largeur dv // n_lift ; garder dv // n_lift >= 3*(P+Q+1)
