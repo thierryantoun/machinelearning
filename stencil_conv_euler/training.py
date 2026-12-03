@@ -36,6 +36,7 @@ dx = x[1] - x[0]
 
 # noms séparés par solveur : les poids Burgers n'ont pas la même forme, et ne sont pas écrasés
 CHECKPOINT_PATH = f"checkpoint_{MODEL}_{SOLVER}.pkl"
+CHECKPOINT_EVERY = 50   # epochs entre deux checkpoints ; multiple de 10 (la sauvegarde se fait dans le bloc d'évaluation, epoch % 10 == 0)
 PARAMS_PATH     = f"params_{MODEL}_{SOLVER}.pkl"
 
 key = random.PRNGKey(0)
@@ -455,7 +456,7 @@ for epoch in range(start_epoch, debut_stage + nb_epoch):   # nb_epoch : durée d
         losses_training.append(float(loss_train))
         losses_validation.append(float(loss_val))
 
-        if epoch % 100 == 0:
+        if epoch % CHECKPOINT_EVERY == 0:
             with open(CHECKPOINT_PATH, "wb") as f:
                 pickle.dump({
                     "epoch": epoch,
