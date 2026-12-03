@@ -34,10 +34,16 @@ print(f"Modèle : {MODEL}")
 
 dx = x[1] - x[0]
 
+# recherche d'hyperparamètres : si DV, N_BLOCKS ou N_LIFT est défini (network.py), les sorties sont suffixées par la
+# configuration -> plusieurs runs dans le même dossier ne s'écrasent pas. Sinon, noms inchangés.
+TAG = (f"_dv{model.dv}_b{model.n_blocks}_l{model.n_lift}"
+       if any(v in os.environ for v in ("DV", "N_BLOCKS", "N_LIFT")) else "")
+print(f"Réseau : dv={model.dv}, n_blocks={model.n_blocks}, n_lift={model.n_lift} (blocs de largeur {model.dv // model.n_lift})")
+
 # noms séparés par solveur : les poids Burgers n'ont pas la même forme, et ne sont pas écrasés
-CHECKPOINT_PATH = f"checkpoint_{MODEL}_{SOLVER}.pkl"
+CHECKPOINT_PATH = f"checkpoint_{MODEL}_{SOLVER}{TAG}.pkl"
 CHECKPOINT_EVERY = 50   # epochs entre deux checkpoints ; multiple de 10 (la sauvegarde se fait dans le bloc d'évaluation, epoch % 10 == 0)
-PARAMS_PATH     = f"params_{MODEL}_{SOLVER}.pkl"
+PARAMS_PATH     = f"params_{MODEL}_{SOLVER}{TAG}.pkl"
 
 key = random.PRNGKey(0)
 key_init, key_train, key_val = random.split(key, 3)
@@ -361,6 +367,8 @@ else:
     loss0, _ = loss_fn(params, *_generate_batch_jit(key_traj_train))
     print(f"[init] loss={loss0:.6f}")
 
+print(f"Nombre de paramètres : {sum(p.size for p in jax.tree_util.tree_leaves(params)):,}")
+
 if ONPOLICY_ENABLED:
     print(f"Model-in-the-loop actif : {ONPOLICY_TRAJ} trajectoires on-policy, "
           f"profondeur max {ONPOLICY_MAX_STEPS}, régénérées tous les {ONPOLICY_REGEN_EVERY} epoch(s).")
@@ -368,9 +376,9 @@ if ONPOLICY_ENABLED:
 u0s_onpolicy = None   # dernières paires on-policy générées, pour le diagnostic
 
 # losses toutes les 10 epochs, écrasé à chaque training (colonnes séparées par des tabulations, pour tracer)
-LOSS_LOG_PATH = "losses.txt"
+LOSS_LOG_PATH = f"losses{TAG}.txt"
 # pas sautés (loss ou gradient non fini) : epoch, indice du pas, clé du batch (regénérable par generate_batch)
-SAUTES_PATH = "pas_sautes.txt"
+SAUTES_PATH = f"pas_sautes{TAG}.txt"
 open(SAUTES_PATH, "w").close()
 n_sautes_total = 0
 loss_log = open(LOSS_LOG_PATH, "w")
