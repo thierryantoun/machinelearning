@@ -18,7 +18,7 @@ from initial_data import keys_non_constantes, generate_initial_data_euler
 from euler_solver import euler_solver
 from network import stencil_conv1D
 from loss import (model, loss_fn, make_train_step, predict_F, V_max, R_max, normalise, T_bloc,
-                  indices_fenetres, masque_cone, V_R_loc)
+                  indices_fenetres, masque_cone, V_R_loc, bloc)
 
 batch_size = int(os.environ.get("BENCH_BATCH", batch_size))   # BENCH_BATCH=8 pour un test local léger
 N_BENCH = int(sys.argv[1]) if len(sys.argv) > 1 else 20 * batch_size
@@ -52,6 +52,14 @@ optimizer = optax.chain(optax.clip_by_global_norm(1.0),
 params    = model.init(random.PRNGKey(1), jnp.ones((3, n)))
 opt_state = optimizer.init(params)
 train_step = make_train_step(optimizer)
+
+# BENCH_BLOC=1 : seulement un bloc du réseau à l'inférence (bloc de loss.py) sur batch_size états, puis arrêt.
+# Ligne "TEMPS_BLOC_MS <ms>" lue par bilan_grille.py --temps (lancer avec N_BENCH = batch_size)
+if os.environ.get("BENCH_BLOC") == "1":
+    bloc_b = jax.jit(jax.vmap(lambda u: bloc(params, u)[0]))
+    t_bloc = chrono(f"un bloc du réseau (inférence, {batch_size} états)", bloc_b, u0b)
+    print(f"TEMPS_BLOC_MS {1e3 * t_bloc:.6f}")
+    sys.exit(0)
 
 # estimation du coût : têtes denses appliquées 2 fois (N et N_bar), lifting sur la fenêtre ; x3 avec la rétropropagation
 faces = batch_size * n
