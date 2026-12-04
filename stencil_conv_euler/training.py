@@ -38,6 +38,12 @@ dx = x[1] - x[0]
 # configuration -> plusieurs runs dans le même dossier ne s'écrasent pas. Sinon, noms inchangés.
 TAG = (f"_dv{model.dv}_b{model.n_blocks}_l{model.n_lift}"
        if any(v in os.environ for v in ("DV", "N_BLOCKS", "N_LIFT")) else "")
+# PAS_PAR_EPOCH (variable d'environnement) : pas par epoch propre à la config, pour des runs à temps d'entraînement égal.
+# Ajouté au suffixe -> ne reprend pas un checkpoint de la même config entraînée avec un autre nombre de pas
+if "PAS_PAR_EPOCH" in os.environ:
+    PAS_PAR_EPOCH = int(os.environ["PAS_PAR_EPOCH"])
+    TAG += f"_pas{PAS_PAR_EPOCH}"
+print(f"Pas par epoch : {PAS_PAR_EPOCH}")
 print(f"Réseau : dv={model.dv}, n_blocks={model.n_blocks}, n_lift={model.n_lift} (blocs de largeur {model.dv // model.n_lift})")
 
 # noms séparés par solveur : les poids Burgers n'ont pas la même forme, et ne sont pas écrasés
