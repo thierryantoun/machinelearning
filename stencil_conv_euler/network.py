@@ -1,3 +1,5 @@
+import os
+
 import flax.linen as nn
 import jax.numpy as jnp
 
@@ -77,4 +79,7 @@ class stencil_conv1D(nn.Module):
         return self._head(self._somme(a))
 
 
-model = stencil_conv1D(activation=nn.gelu, dv=320, n_blocks=8, n_lift=4, lift_activation=nn.gelu)   # blocs de largeur dv // n_lift ; garder dv // n_lift >= 3*(P+Q+1)
+# DV, N_BLOCKS, N_LIFT : variables d'environnement pour la recherche d'hyperparamètres (DV=640 N_LIFT=4 python training.py) ;
+# absentes -> valeurs ci-dessous
+model = stencil_conv1D(activation=nn.gelu, dv=int(os.environ.get("DV", 320)), n_blocks=int(os.environ.get("N_BLOCKS", 8)),
+                       n_lift=int(os.environ.get("N_LIFT", 4)), lift_activation=nn.gelu)   # blocs de largeur dv // n_lift ; garder dv // n_lift >= 3*(P+Q+1)
