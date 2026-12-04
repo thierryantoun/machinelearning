@@ -20,6 +20,11 @@ import re
 import subprocess
 import sys
 
+# le bilan lui-même tourne sur CPU : sinon l'import de network_parameters (jax) préalloue 75 % du GPU et les mesures
+# bench_step.py lancées en sous-processus n'ont plus de mémoire (cublas). Les sous-processus retrouvent le réglage d'origine
+_JAX_PLATFORMS_ORIG = os.environ.get("JAX_PLATFORMS")
+os.environ["JAX_PLATFORMS"] = "cpu"
+
 import numpy as np
 import matplotlib
 matplotlib.use("Agg")
@@ -50,6 +55,10 @@ def lire_cache():
 def mesurer_temps(dv, nb, nl):
     "Lance bench_step.py en mode BENCH_BLOC pour une config ; renvoie le temps d'un bloc en ms (None si échec)."
     env = dict(os.environ, DV=str(dv), N_BLOCKS=str(nb), N_LIFT=str(nl), BENCH_BLOC="1")
+    if _JAX_PLATFORMS_ORIG is None:       # la mesure se fait sur le GPU, pas sur le CPU imposé au bilan
+        env.pop("JAX_PLATFORMS")
+    else:
+        env["JAX_PLATFORMS"] = _JAX_PLATFORMS_ORIG
     res = subprocess.run([sys.executable, BENCH, str(batch_size)], env=env, capture_output=True, text=True,
                          cwd=os.path.dirname(BENCH))
     m = re.search(r"TEMPS_BLOC_MS (\S+)", res.stdout)
