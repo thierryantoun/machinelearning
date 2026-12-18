@@ -75,3 +75,34 @@ def euler_solver(U, T_target, return_dist=False):
     if return_dist:
         return U_final, F_final / T_target, T_target, dist
     return U_final, F_final / T_target, T_target
+
+
+# Même schéma qu'euler_solver, mais arrêt sur la distance : avance jusqu'à ce que l'onde physique la plus rapide
+# (max(|u| + c), dist[1] d'euler_solver) ait parcouru lam cellules. Le dernier pas est raccourci pour tomber pile
+# sur lam. Renvoie (U_final, flux moyen, T_star) : T_star = temps du bloc à lambda exact (cible du réseau CFL)
+@jax.jit
+def euler_solver_lambda(U, lam):
+    dx = 1.0 / U.shape[-1]   # domaine périodique [0, 1)
+
+    def cond_fn(carry):
+        U, t, F, dist = carry
+        return dist < lam * (1.0 - 1e-6)   # tolérance : le dernier pas atterrit sur lam aux arrondis près
+
+    def body_fn(carry):
+        U, t, F, dist = carry
+        rho, u, p = primitives(U)
+        a = rho * jnp.sqrt(gamma * p / rho)
+        aface = K_A * jnp.maximum(a, jnp.roll(a, -1, axis=-1))
+        s_ac = jnp.maximum(aface, jnp.roll(aface, 1, axis=-1)) / rho
+        s_max = jnp.max(jnp.abs(u) + s_ac)
+        s_phys = jnp.max(jnp.abs(u) + jnp.sqrt(gamma * p / rho))
+        dt_cfl = cfl * dx / s_max
+        dt_step = jnp.minimum(dt_cfl, (lam - dist) * dx / s_phys)  # ne jamais dépasser lam cellules
+        f_face = flux(U, jnp.roll(U, -1, axis=-1))
+        U_new = U - dt_step / dx * (f_face - jnp.roll(f_face, 1, axis=-1))
+        return (U_new, t + dt_step, F + dt_step * f_face, dist + s_phys * dt_step / dx)
+
+    U_final, T_star, F_final, _ = jax.lax.while_loop(
+        cond_fn, body_fn, (U, 0.0, jnp.zeros_like(U), jnp.zeros((), U.dtype))
+    )
+    return U_final, F_final / T_star, T_star

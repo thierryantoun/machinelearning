@@ -1,0 +1,72 @@
+import os
+import sys
+import pickle
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, os.path.dirname(HERE))  # network, initial_data, ... sont dans stencil_conv_euler/
+
+import jax
+import jax.numpy as jnp
+from jax import random
+import optax
+
+from cfl.network import model_cfl
+from network_parameters import x
+from initial_data import generate_initial_data_euler
+from loss_cfl import log_r_cible, loss_fn, make_train_step
+
+N_TRAJ    = int(os.environ.get("N_TRAJ", 1024))
+N_VAL     = int(os.environ.get("N_VAL", 4096))
+N_STEPS   = int(os.environ.get("N_STEPS", 5000))
+LOG_EVERY = int(os.environ.get("LOG_EVERY", 100))
+PEAK_LR   = 1e-3
+PARAMS_CFL_PATH = os.path.join(HERE, "params_cfl.pkl")
+
+print(jax.devices())
+
+
+def generate_batch(key, n_traj):
+    u0s = jax.vmap(generate_initial_data_euler)(random.split(key, n_traj))
+    return u0s, jax.vmap(log_r_cible)(u0s)
+
+generate_batch_jit = jax.jit(generate_batch, static_argnums=1)
+
+
+key = random.PRNGKey(0)
+key_init, key_train, key_val = random.split(key, 3)
+
+u0s_val, log_r_val = generate_batch_jit(key_val, N_VAL)
+r_val = jnp.exp(log_r_val)
+print(f"Validation : {N_VAL} CI, r = T*/T0 : min={float(r_val.min()):.3f}, moyenne={float(r_val.mean()):.3f}, "
+      f"max={float(r_val.max()):.3f}")
+
+params = model_cfl.init(key_init, jnp.ones((3, x.shape[0])))
+print(f"Nombre de paramètres : {sum(p.size for p in jax.tree_util.tree_leaves(params)):,}")
+
+optimizer = optax.chain(
+    optax.clip_by_global_norm(1.0),
+    optax.adam(optax.cosine_decay_schedule(PEAK_LR, N_STEPS)),
+)
+opt_state  = optimizer.init(params)
+train_step = make_train_step(optimizer)
+
+print(f"[init] val={float(loss_fn(params, u0s_val, log_r_val)):.5f}")
+
+best_val, best_params, n_sautes = float("inf"), params, 0
+for step in range(N_STEPS):
+    u0s, log_r = generate_batch_jit(random.fold_in(key_train, step), N_TRAJ)
+    params, opt_state, saute = train_step(params, opt_state, u0s, log_r)
+    n_sautes += int(saute)
+
+    if step % LOG_EVERY == 0 or step == N_STEPS - 1:
+        loss_train = float(loss_fn(params, u0s, log_r))
+        loss_val   = float(loss_fn(params, u0s_val, log_r_val))
+        marker = ""
+        if loss_val < best_val:
+            best_val, best_params, marker = loss_val, params, " *"
+        print(f"Pas {step} | train={loss_train:.5f} | val={loss_val:.5f}{marker}"
+              + (f" | {n_sautes} pas sautés" if n_sautes else ""))
+
+with open(PARAMS_CFL_PATH, "wb") as f:
+    pickle.dump(best_params, f)
+print(f"Meilleure val : {best_val:.5f} (erreur moyenne sur log r) ; params sauvegardés dans {PARAMS_CFL_PATH}")

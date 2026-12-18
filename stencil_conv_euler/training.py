@@ -19,7 +19,7 @@ from network_parameters import (
 from initial_data import generate_initial_data, generate_initial_data_euler, ic_types_euler, keys_non_constantes
 from cas_difficiles import generer_validation, FAMILLES
 from euler_solver import primitives, gamma
-from loss import model, loss_fn, make_train_step, predict_F, V_max, R_max, normalise, T_bloc, bloc
+from loss import model, loss_fn, make_train_step, predict_F, V_max, R_max, normalise, T_bloc, T_cfl, bloc
 from network_parameters import lambda_phys, lambda_hf
 
 if SOLVER == "advection":
@@ -54,8 +54,12 @@ PARAMS_PATH     = f"params_{MODEL}_{SOLVER}{TAG}.pkl"
 key = random.PRNGKey(0)
 key_init, key_train, key_val = random.split(key, 3)
 
-# lambda = T * V / dx est fixé : chaque bloc dure T = T_bloc(u),
-# calculé par état dans generate_trajectory ci-dessous.
+# réseau CFL pré-entraîné (cfl/training_cfl.py), gelé : chaque bloc dure T = T_cfl(params_cfl, u),
+# durée prédite pour que l'onde la plus rapide parcoure LAMBDA cellules.
+PARAMS_CFL_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "cfl", "params_cfl.pkl")
+with open(PARAMS_CFL_PATH, "rb") as f:
+    params_cfl = pickle.load(f)
+print(f"Params CFL (gelés) chargés depuis {PARAMS_CFL_PATH}")
 
 N_VAL      = N_VAL_TRAJ * MULTIPLE_STEPS
 
@@ -67,14 +71,14 @@ def wave_speeds(U, V):
     return jnp.min(u - c), jnp.max(u + c)
 
 def generate_trajectory(key):
-    "Trajectoire de MULTIPLE_STEPS blocs en vraies valeurs, chacun integre sur T = T_bloc(u)."
+    "Trajectoire de MULTIPLE_STEPS blocs en vraies valeurs, chacun integre sur T = T_cfl(params_cfl, u)."
     return trajectoire(generate_initial_data_euler(key))
 
 def trajectoire(u0):
     "MULTIPLE_STEPS blocs du vrai solveur depuis l'état u0 (3, n)."
     def run_chunk(u, _):
         V = V_max(u)
-        T = T_bloc(u)
+        T = T_cfl(params_cfl, u)
         u_next, _, _ = _solver(u, T)
         return u_next, (u, u_next, T, wave_speeds(u_next, V))
 
@@ -117,7 +121,7 @@ def _onpolicy_chunk(keys_ic, r, params):
 
     def rollout_model(u0):
         def body(u, _):
-            u_next, _ = bloc(params, u)   # un bloc du réseau en vraies valeurs (normalisation par V incluse)
+            u_next, _ = bloc(params, params_cfl, u)   # un bloc du réseau en vraies valeurs (normalisation par V incluse)
             return u_next, u_next
         _, states = jax.lax.scan(body, u0, None, length=ONPOLICY_MAX_STEPS)
         return jnp.concatenate([u0[None], states], axis=0)  # (ONPOLICY_MAX_STEPS+1, 3, n), indice 0 = IC
@@ -137,7 +141,7 @@ def _onpolicy_chunk(keys_ic, r, params):
     u0s_corrupted = u0s_corrupted.reshape(-1, *u0s_corrupted.shape[-2:])    # (ONPOLICY_TRAJ*k, 3, n)
 
     def relabel(u):
-        u_true_next, _, _ = _solver(u, T_bloc(u))
+        u_true_next, _, _ = _solver(u, T_cfl(params_cfl, u))
         return u_true_next
 
     u_finals_true = jax.vmap(relabel)(u0s_corrupted)
@@ -153,8 +157,8 @@ def _onpolicy_chunk(keys_ic, r, params):
 
 @jax.jit
 def relabel_batch(us):
-    "Cibles du vrai solveur sur T_bloc(u) pour un lot d'états (N, 3, n)."
-    return jax.vmap(lambda u: _solver(u, T_bloc(u))[0])(us)
+    "Cibles du vrai solveur sur T_cfl(params_cfl, u) pour un lot d'états (N, 3, n)."
+    return jax.vmap(lambda u: _solver(u, T_cfl(params_cfl, u))[0])(us)
 
 
 def print_memoire(etiquette):
@@ -199,8 +203,12 @@ def generate_batch(key):
 
 # validation = cas difficiles (blast, Riemann fort, proche du vide, collision de chocs ; cas_difficiles.py), fixe :
 # sélection des meilleurs paramètres sur ces cas. La loss "Train" (batchs neufs) suit la distribution d'entraînement
-u0s_validation, u_finals_validation, familles_validation = generer_validation(key_traj_val, N_VAL_TRAJ)
-ts_validation = jax.vmap(T_bloc)(u0s_validation)
+u0s_validation, _, familles_validation = generer_validation(key_traj_val, N_VAL_TRAJ)
+# cas_difficiles.py donne des cibles à T_bloc : recalculées à T_cfl(params_cfl, u), par morceaux de CHUNK_TRAJ (mémoire)
+u_finals_validation = jnp.concatenate([relabel_batch(u0s_validation[i:i + CHUNK_TRAJ])
+                                       for i in range(0, u0s_validation.shape[0], CHUNK_TRAJ)], axis=0)
+ts_validation = jax.vmap(lambda u: T_cfl(params_cfl, u))(u0s_validation)
+r_validation  = ts_validation / jax.vmap(T_bloc)(u0s_validation)
 print_memoire("après génération de la validation")
 print(f"Validation : {u0s_validation.shape[0]} paires de cas difficiles, "
       + ", ".join(f"{nom} {int(jnp.sum(familles_validation == i))}" for i, nom in enumerate(FAMILLES)))
@@ -208,7 +216,8 @@ print(f"Validation : {u0s_validation.shape[0]} paires de cas difficiles, "
 speeds_traj_val = jax.vmap(wave_speeds)(u_finals_validation, jax.vmap(V_max)(u0s_validation))
 a_min = float(jnp.min(speeds_traj_val[0]))
 a_max = float(jnp.max(speeds_traj_val[1]))
-cellules = math.ceil(max(-a_min, a_max) * LAMBDA)   # estimation grossière (vitesse de fin de bloc sur tout le bloc) ; mesure_Q.py est plus précis
+# estimation grossière (vitesse de fin de bloc sur tout le bloc, durée r * T_bloc) ; mesure_Q.py est plus précis
+cellules = math.ceil(float(jnp.max(jnp.maximum(-speeds_traj_val[0], speeds_traj_val[1]) * r_validation)) * LAMBDA)
 print(f"Vitesses normalisées en fin de bloc (validation) : a_min={a_min:.4f}, a_max={a_max:.4f}, lambda={LAMBDA:g} "
       f"-> {cellules} cellules de chaque côté, MARGE={cellules - LAMBDA:g} cellules (réseau : Q={Q})")
 
@@ -216,10 +225,11 @@ n_batches     = PAS_PAR_EPOCH
 n_batches_val = max(1, u0s_validation.shape[0] // batch_size)
 print(f"Apprentissage en ligne : {n_batches} pas par epoch x {batch_size} paires neuves = {n_batches * batch_size} paires par epoch")
 
-# Diagnostic : la durée des blocs T = T_bloc(u) varie selon l'état ; c'est T * V / dx qui est fixe.
+# Diagnostic : T = T_cfl = r * T_bloc ; T * V0 / dx = LAMBDA * r varie selon l'état (V0 = V_max du début du bloc)
 print(f"T_batch (validation): min={ts_validation.min():.6f}, max={ts_validation.max():.6f}, mean={ts_validation.mean():.6f}")
 print(f"dx = {dx:.6f}")
-print(f"T * V / dx (facteur d'amplification, fixe) : {LAMBDA:.2f}")
+print(f"r = T_cfl / T_bloc (validation) : min={r_validation.min():.4f}, max={r_validation.max():.4f}, mean={r_validation.mean():.4f} "
+      f"-> T * V0 / dx = LAMBDA * r dans [{LAMBDA * r_validation.min():.2f}, {LAMBDA * r_validation.max():.2f}]")
 
 # optimiseur
 PEAK_LR       = 5e-4
@@ -250,7 +260,7 @@ def run_epoch(params, opt_state, key, n_batches_epoch):
     def body(carry, k):
         params, opt_state = carry
         u0s, ufs = generate_batch(k)
-        params, opt_state, saute = train_step(params, opt_state, u0s, ufs)
+        params, opt_state, saute = train_step(params, params_cfl, opt_state, u0s, ufs)
         return (params, opt_state), (saute, k)
 
     (params, opt_state), (sautes, cles) = jax.lax.scan(body, (params, opt_state), random.split(key, n_batches_epoch))
@@ -264,7 +274,7 @@ def eval_losses_en_ligne(params, key, n_batches_eval):
     totals = None
     for i in range(n_batches_eval):
         u0s, ufs = _generate_batch_jit(random.fold_in(key, i))
-        _, aux = loss_fn(params, u0s, ufs)
+        _, aux = loss_fn(params, params_cfl, u0s, ufs)
         totals = {k: 0.0 for k in aux} if totals is None else totals
         for k, v in aux.items():
             totals[k] += v
@@ -299,7 +309,7 @@ def eval_losses(params, u0s, u_finals, n_batches_eval):
     totals = None
     for i in range(n_batches_eval):
         sl = slice(i * batch_size, (i + 1) * batch_size)
-        _, aux = loss_fn(params, u0s[sl], u_finals[sl])
+        _, aux = loss_fn(params, params_cfl, u0s[sl], u_finals[sl])
         if totals is None:
             totals = {k: 0.0 for k in aux}
         for k, v in aux.items():
@@ -310,11 +320,12 @@ def eval_losses(params, u0s, u_finals, n_batches_eval):
 # diagnostic seul (hors gradient, loss inchangée) : cellules où la prédiction d'un bloc sort du domaine physique,
 # même calcul de u_pred que _loss_stencil_conv1D. p < 0 compté là où rho > 0 (q = rho p / (gamma - 1) < 0)
 @jax.jit
-def _non_physique(params, u0s):
+def _non_physique(params, params_cfl, u0s):
+    r_pred = jax.vmap(lambda u: T_cfl(params_cfl, u) / T_bloc(u))(u0s)
     Vs, Rs = jax.vmap(V_max)(u0s), jax.vmap(R_max)(u0s)
     u0s    = jax.vmap(normalise)(u0s, Vs, Rs)
     F_pred = jax.vmap(lambda u: predict_F(params, u))(u0s)
-    u_pred = u0s - LAMBDA * (F_pred - jnp.roll(F_pred, 1, axis=-1))
+    u_pred = u0s - LAMBDA * r_pred.reshape(-1, 1, 1) * (F_pred - jnp.roll(F_pred, 1, axis=-1))
     rho, q = u_pred[:, 0], u_pred[:, 0] * u_pred[:, 2] - 0.5 * u_pred[:, 1]**2
     rho_neg, p_neg = rho < 0, (rho > 0) & (q < 0)
     return jnp.sum(rho_neg), jnp.sum(p_neg), jnp.sum(jnp.any(rho_neg | p_neg, axis=-1))
@@ -323,7 +334,7 @@ def print_non_physique(params, u0s, n_batches_eval, etiquette):
     n_rho, n_p, n_ci = 0, 0, 0
     for i in range(n_batches_eval):
         sl = slice(i * batch_size, (i + 1) * batch_size)
-        a, b, c = _non_physique(params, u0s[sl])
+        a, b, c = _non_physique(params, params_cfl, u0s[sl])
         n_rho, n_p, n_ci = n_rho + int(a), n_p + int(b), n_ci + int(c)
     print(f"  {etiquette} non physique : rho<0 dans {n_rho} cellules, p<0 dans {n_p} cellules "
           f"(sur {n_batches_eval * batch_size} × {u0s.shape[-1]}), {n_ci} CI touchées")
@@ -370,7 +381,7 @@ else:
     best_params = params
     epochs_no_improve = 0
     lr_current = PEAK_LR
-    loss0, _ = loss_fn(params, *_generate_batch_jit(key_traj_train))
+    loss0, _ = loss_fn(params, params_cfl, *_generate_batch_jit(key_traj_train))
     print(f"[init] loss={loss0:.6f}")
 
 print(f"Nombre de paramètres : {sum(p.size for p in jax.tree_util.tree_leaves(params)):,}")
