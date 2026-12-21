@@ -19,7 +19,6 @@ from loss_cfl import log_r_cible, loss_fn, make_train_step
 N_TRAJ    = batch_size                 # CI neuves par pas
 N_VAL     = N_VAL_TRAJ                 # jeu de validation fixe
 N_STEPS   = nb_epoch * PAS_PAR_EPOCH   # nombre total de pas (cosine sur N_STEPS)
-LOG_EVERY = int(os.environ.get("LOG_EVERY", 100))
 PEAK_LR   = 1e-3
 PARAMS_CFL_PATH = os.path.join(HERE, "params_cfl.pkl")
 
@@ -54,19 +53,21 @@ train_step = make_train_step(optimizer)
 print(f"[init] val={float(loss_fn(params, u0s_val, log_r_val)):.5f}")
 
 best_val, best_params, n_sautes = float("inf"), params, 0
-for step in range(N_STEPS):
-    u0s, log_r = generate_batch_jit(random.fold_in(key_train, step), N_TRAJ)
-    params, opt_state, saute = train_step(params, opt_state, u0s, log_r)
-    n_sautes += int(saute)
+for epoch in range(nb_epoch):
+    for pas in range(PAS_PAR_EPOCH):
+        step = epoch * PAS_PAR_EPOCH + pas
+        u0s, log_r = generate_batch_jit(random.fold_in(key_train, step), N_TRAJ)
+        params, opt_state, saute = train_step(params, opt_state, u0s, log_r)
+        n_sautes += int(saute)
 
-    if step % LOG_EVERY == 0 or step == N_STEPS - 1:
-        loss_train = float(loss_fn(params, u0s, log_r))
-        loss_val   = float(loss_fn(params, u0s_val, log_r_val))
-        marker = ""
-        if loss_val < best_val:
-            best_val, best_params, marker = loss_val, params, " *"
-        print(f"Pas {step} | train={loss_train:.5f} | val={loss_val:.5f}{marker}"
-              + (f" | {n_sautes} pas sautés" if n_sautes else ""))
+    # fin d'epoch : train sur le dernier batch, val sur le jeu fixe, meilleur modèle gardé
+    loss_train = float(loss_fn(params, u0s, log_r))
+    loss_val   = float(loss_fn(params, u0s_val, log_r_val))
+    marker = ""
+    if loss_val < best_val:
+        best_val, best_params, marker = loss_val, params, " *"
+    print(f"Epoch {epoch} | train={loss_train:.5f} | val={loss_val:.5f}{marker}"
+          + (f" | {n_sautes} pas sautés" if n_sautes else ""), flush=True)
 
 with open(PARAMS_CFL_PATH, "wb") as f:
     pickle.dump(best_params, f)
