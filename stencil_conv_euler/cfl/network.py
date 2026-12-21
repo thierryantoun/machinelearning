@@ -1,5 +1,5 @@
 import math
-
+import jax.numpy as jnp
 import flax.linen as nn
 
 from network_parameters import LAMBDA
@@ -14,8 +14,7 @@ class cfl(nn.Module):
         self.dense = nn.Dense(features=1, use_bias=True)
 
     def __call__(self, v):
-        v = self.activation(self.conv(v.T))
-        # v = (jnp.max(v, axis=0))
-        return self.dense(v)[0, 0]
+        v = self.activation(self.conv(v.T))   # (n, width)
+        return jnp.min(self.dense(v))         # dense : (n, 1), une valeur par cellule -> min sur les cellules
 
 model_cfl = cfl(width=64, activation=nn.gelu, size_conv=math.ceil(LAMBDA))
