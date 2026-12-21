@@ -17,4 +17,4 @@ class cfl(nn.Module):
         v = self.activation(self.conv(v.T))   # (n, width)
         return jnp.min(self.dense(v))         # dense : (n, 1), une valeur par cellule -> min sur les cellules
 
-model_cfl = cfl(width=64, activation=nn.gelu, size_conv=math.ceil(LAMBDA))
+model_cfl = cfl(width=64, activation=nn.gelu, size_conv=2*math.ceil(LAMBDA)+1)

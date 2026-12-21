@@ -11,13 +11,14 @@ from jax import random
 import optax
 
 from cfl.network import model_cfl
-from network_parameters import x
+from network_parameters import x, PAS_PAR_EPOCH, N_VAL_TRAJ, batch_size, nb_epoch
 from initial_data import generate_initial_data_euler
 from loss_cfl import log_r_cible, loss_fn, make_train_step
 
-N_TRAJ    = int(os.environ.get("N_TRAJ", 1024))
-N_VAL     = int(os.environ.get("N_VAL", 4096))
-N_STEPS   = int(os.environ.get("N_STEPS", 5000))
+# mêmes réglages que le modèle de flux (network_parameters.py)
+N_TRAJ    = batch_size                 # CI neuves par pas
+N_VAL     = N_VAL_TRAJ                 # jeu de validation fixe
+N_STEPS   = nb_epoch * PAS_PAR_EPOCH   # nombre total de pas (cosine sur N_STEPS)
 LOG_EVERY = int(os.environ.get("LOG_EVERY", 100))
 PEAK_LR   = 1e-3
 PARAMS_CFL_PATH = os.path.join(HERE, "params_cfl.pkl")
