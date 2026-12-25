@@ -3,7 +3,9 @@ import jax.numpy as jnp
 import optax
 from cfl.network import model_cfl
 from network_parameters import LAMBDA
-from euler_solver import euler_solver_lambda, primitives, gamma
+from euler_solver import euler_solver_lambda, indices_cone, primitives, gamma
+
+POIDS_SOUS = 5.0   # sous-estimer g (masque trop étroit) coûte POIDS_SOUS fois plus que le surestimer
 
 
 def V_max(U):
@@ -21,26 +23,37 @@ def T_bloc(U):
     return LAMBDA / U.shape[-1] / V_max(U)
 
 
-def log_r_cible(U0):
-    _, _, T_star = euler_solver_lambda(U0, LAMBDA)
-    return jnp.log(T_star / T_bloc(U0))
+def cibles_cfl(U0):
+    "log_r = log(T_star / T_bloc) ; g_i = log(Vmax_i / V_i(0)), max de |u| + c dans le cône de la face i, V_i(0) : sur +-LAMBDA à t=0."
+    _, _, T_star, v_max = euler_solver_lambda(U0, LAMBDA, return_vmax=True)
+    rho, u, p = primitives(U0)
+    v0  = jnp.abs(u) + jnp.sqrt(gamma * p / rho)
+    g   = jnp.log(v_max / jnp.max(v0[indices_cone(U0.shape[-1])], axis=-1))
+    return jnp.log(T_star / T_bloc(U0)), g
+
+def predict_cfl(params, U0):
+    return model_cfl.apply(params, normalise(U0, V_max(U0), R_max(U0)))   # (log_r, g)
 
 def predict_log_r(params, U0):
-    return model_cfl.apply(params, normalise(U0, V_max(U0), R_max(U0)))
+    return predict_cfl(params, U0)[0]
 
 def T_cfl(params, U0):
     return T_bloc(U0) * jnp.exp(predict_log_r(params, U0))
 
-def loss_cfl(params, U0s, log_r_cibles):
-    log_r_pred = jax.vmap(lambda u: predict_log_r(params, u))(U0s)
-    return jnp.mean(jnp.abs(log_r_pred - log_r_cibles))
+def loss_cfl(params, U0s, cibles):
+    log_r_cib, g_cib = cibles
+    log_r_pred, g_pred = jax.vmap(lambda u: predict_cfl(params, u))(U0s)
+    loss_r = jnp.mean(jnp.abs(log_r_pred - log_r_cib))
+    e      = g_pred - g_cib
+    loss_g = jnp.mean(jnp.where(e < 0, -POIDS_SOUS * e, e))
+    return loss_r + loss_g, {"loss_r": loss_r, "loss_g": loss_g}
 
 loss_fn = jax.jit(loss_cfl)
 
 def make_train_step(optimizer):
     @jax.jit
-    def train_step(params, opt_state, u0s_batch, log_r_cibles_batch):
-        loss, grads = jax.value_and_grad(loss_fn)(params, u0s_batch, log_r_cibles_batch)
+    def train_step(params, opt_state, u0s_batch, cibles_batch):
+        (loss, _), grads = jax.value_and_grad(loss_fn, has_aux=True)(params, u0s_batch, cibles_batch)
         fini = jnp.isfinite(loss) & jnp.all(jnp.array([jnp.all(jnp.isfinite(g)) for g in jax.tree_util.tree_leaves(grads)]))
         updates, new_opt_state = optimizer.update(grads, opt_state, params)
         new_params = optax.apply_updates(params, updates)

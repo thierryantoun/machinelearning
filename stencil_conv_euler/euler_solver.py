@@ -1,8 +1,9 @@
+import math
 from functools import partial
 
 import jax
 import jax.numpy as jnp
-from network_parameters import cfl
+from network_parameters import cfl, LAMBDA
 
 gamma = 5. / 3.
 K_A = 1.1   # aface = K_A * max(rho_L c_L, rho_R c_R), partagé par flux et pas de temps
@@ -77,32 +78,49 @@ def euler_solver(U, T_target, return_dist=False):
     return U_final, F_final / T_target, T_target
 
 
+# Cellules à moins de LAMBDA de la face i+1/2 : i+1-LAMBDA..i à gauche, i+1..i+LAMBDA à droite
+K_CONE = jnp.arange(1 - math.ceil(LAMBDA), math.ceil(LAMBDA) + 1)
+
+def indices_cone(nx):
+    return (jnp.arange(nx)[:, None] + K_CONE[None, :]) % nx
+
+
 # Même schéma qu'euler_solver, mais arrêt sur la distance : avance jusqu'à ce que l'onde physique la plus rapide
 # (max(|u| + c), dist[1] d'euler_solver) ait parcouru lam cellules. Le dernier pas est raccourci pour tomber pile
 # sur lam. Renvoie (U_final, flux moyen, T_star) : T_star = temps du bloc à lambda exact (cible du réseau CFL)
-@jax.jit
-def euler_solver_lambda(U, lam):
+# return_vmax=True (lam <= LAMBDA) : renvoie aussi v_max (n,) = max de |u| + c dans le cône de chaque face, qui se
+# rétrécit : à l'instant t, seules les cellules à moins de lam - dist(t) peuvent encore atteindre la face avant la fin
+@partial(jax.jit, static_argnames="return_vmax")
+def euler_solver_lambda(U, lam, return_vmax=False):
     dx = 1.0 / U.shape[-1]   # domaine périodique [0, 1)
+    idx = indices_cone(U.shape[-1])
 
     def cond_fn(carry):
-        U, t, F, dist = carry
+        U, t, F, dist, v_max = carry
         return dist < lam * (1.0 - 1e-6)   # tolérance : le dernier pas atterrit sur lam aux arrondis près
 
     def body_fn(carry):
-        U, t, F, dist = carry
+        U, t, F, dist, v_max = carry
         rho, u, p = primitives(U)
         a = rho * jnp.sqrt(gamma * p / rho)
         aface = K_A * jnp.maximum(a, jnp.roll(a, -1, axis=-1))
         s_ac = jnp.maximum(aface, jnp.roll(aface, 1, axis=-1)) / rho
         s_max = jnp.max(jnp.abs(u) + s_ac)
-        s_phys = jnp.max(jnp.abs(u) + jnp.sqrt(gamma * p / rho))
+        v = jnp.abs(u) + jnp.sqrt(gamma * p / rho)
+        s_phys = jnp.max(v)
+        if return_vmax:
+            q = jnp.ceil(lam - dist)
+            dans_cone = (K_CONE >= 1 - q) & (K_CONE <= q)
+            v_max = jnp.maximum(v_max, jnp.max(jnp.where(dans_cone, v[idx], 0.0), axis=-1))
         dt_cfl = cfl * dx / s_max
         dt_step = jnp.minimum(dt_cfl, (lam - dist) * dx / s_phys)  # ne jamais dépasser lam cellules
         f_face = flux(U, jnp.roll(U, -1, axis=-1))
         U_new = U - dt_step / dx * (f_face - jnp.roll(f_face, 1, axis=-1))
-        return (U_new, t + dt_step, F + dt_step * f_face, dist + s_phys * dt_step / dx)
+        return (U_new, t + dt_step, F + dt_step * f_face, dist + s_phys * dt_step / dx, v_max)
 
-    U_final, T_star, F_final, _ = jax.lax.while_loop(
-        cond_fn, body_fn, (U, 0.0, jnp.zeros_like(U), jnp.zeros((), U.dtype))
+    U_final, T_star, F_final, _, v_max = jax.lax.while_loop(
+        cond_fn, body_fn, (U, 0.0, jnp.zeros_like(U), jnp.zeros((), U.dtype), jnp.zeros_like(U[0]))
     )
+    if return_vmax:
+        return U_final, F_final / T_star, T_star, v_max
     return U_final, F_final / T_star, T_star

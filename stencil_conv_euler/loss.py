@@ -20,11 +20,12 @@ def vitesses(U):
     rho, u, p = primitives(U)
     return jnp.abs(u) + jnp.sqrt(gamma * p / rho)
 
-def masque_cone(U):
+def masque_cone(U, r):
+    "r = T_cfl / T_bloc : le bloc dure r * T_bloc, la distance locale à vitesse V_fen est LAMBDA * r * V_fen / max(a)."
     idx   = indices_fenetres(U.shape[-1])
     a     = vitesses(U)
     V_fen = jnp.max(a[idx], axis=-1)
-    lambda_loc = LAMBDA * V_fen / jnp.max(a)
+    lambda_loc = LAMBDA * r * V_fen / jnp.max(a)
     q_loc = jnp.clip(jnp.ceil(lambda_loc + MARGE), 1, Q).astype(jnp.int32)
     return (K_FEN[None, :] >= 1 - q_loc[:, None]) & (K_FEN[None, :] <= q_loc[:, None])
 
@@ -39,9 +40,9 @@ def flux_physique(U):
     rho, u, p = primitives(U)
     return jnp.stack([rho * u, rho * u**2 + p, (U[2] + p) * u])
 
-def predict_F(params_model, U0):
+def predict_F(params_model, U0, r):
     idx    = indices_fenetres(U0.shape[-1])
-    masque = masque_cone(U0)
+    masque = masque_cone(U0, r)
     V, R   = V_R_loc(U0, masque)
     ech    = jnp.stack([R, R * V, R * V**2])
     W      = U0[:, idx]
@@ -58,9 +59,9 @@ def bloc(params_model, params_cfl, U): #distingue les params cfl et params du mo
     V   = V_max(U)
     R   = R_max(U)
     U_t = normalise(U, V, R)
-    F_t = predict_F(params_model, U_t)
     T_k = T_cfl(params_cfl, U)
     r   = T_k / T_bloc(U)
+    F_t = predict_F(params_model, U_t, r)
     U_t = U_t - LAMBDA * r * (F_t - jnp.roll(F_t, 1, axis=-1))
     return denormalise(U_t, V, R), T_k
 
@@ -100,8 +101,8 @@ def _loss_stencil_conv1D(params_model, params_cfl, u0s_batch, u_finals_batch):
     Rs = jax.vmap(R_max)(u0s_batch)
     u0s_batch      = jax.vmap(normalise)(u0s_batch, Vs, Rs)
     u_finals_batch = jax.vmap(normalise)(u_finals_batch, Vs, Rs)
-    F_pred = jax.vmap(lambda u: predict_F(params_model, u))(u0s_batch)
     r_pred = jnp.exp(jax.vmap(lambda u: predict_log_r(params_cfl, u))(u0s_batch))
+    F_pred = jax.vmap(lambda u, r: predict_F(params_model, u, r))(u0s_batch, r_pred)
     u_pred = u0s_batch - LAMBDA * r_pred.reshape(-1, 1, 1) * (F_pred - jnp.roll(F_pred, 1, axis=-1))
 
     erreur_vec = u_pred - u_finals_batch
