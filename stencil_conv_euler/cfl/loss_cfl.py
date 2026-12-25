@@ -5,7 +5,7 @@ from cfl.network import model_cfl
 from network_parameters import LAMBDA
 from euler_solver import euler_solver_lambda, indices_cone, primitives, gamma
 
-POIDS_SOUS = 5.0   # sous-estimer g (masque trop étroit) coûte POIDS_SOUS fois plus que le surestimer
+POIDS_SOUS = 5.0   # sous-estimer lambda_loc (masque trop étroit) coûte POIDS_SOUS fois plus que le surestimer
 
 
 def V_max(U):
@@ -24,12 +24,14 @@ def T_bloc(U):
 
 
 def cibles_cfl(U0):
-    "log_r = log(T_star / T_bloc) ; g_i = log(Vmax_i / V_i(0)), max de |u| + c dans le cône de la face i, V_i(0) : sur +-LAMBDA à t=0."
+    """log_r = log(T_star / T_bloc) ; g_i = log(Vmax_i / V_i(0)), max de |u| + c dans le cône de la face i, V_i(0) : sur +-LAMBDA à t=0 ;
+    l0_i = LAMBDA * r * V_i(0) / max(a) : lambda_loc en cellules si rien n'accélère."""
     _, _, T_star, v_max = euler_solver_lambda(U0, LAMBDA, return_vmax=True)
     rho, u, p = primitives(U0)
     v0  = jnp.abs(u) + jnp.sqrt(gamma * p / rho)
-    g   = jnp.log(v_max / jnp.max(v0[indices_cone(U0.shape[-1])], axis=-1))
-    return jnp.log(T_star / T_bloc(U0)), g
+    V0  = jnp.max(v0[indices_cone(U0.shape[-1])], axis=-1)
+    r   = T_star / T_bloc(U0)
+    return jnp.log(r), jnp.log(v_max / V0), LAMBDA * r * V0 / jnp.max(v0)
 
 def predict_cfl(params, U0):
     return model_cfl.apply(params, normalise(U0, V_max(U0), R_max(U0)))   # (log_r, g)
@@ -40,12 +42,19 @@ def predict_log_r(params, U0):
 def T_cfl(params, U0):
     return T_bloc(U0) * jnp.exp(predict_log_r(params, U0))
 
+def lambda_loc(l0, g):
+    return jnp.minimum(LAMBDA, l0 * jnp.exp(jnp.minimum(g, 6.0)))   # g borné : pas de débordement de l'exp
+
+def loss_masque(g_pred, g_cib, l0):
+    "Erreur sur lambda_loc, en cellules : sous-estimer coûte POIDS_SOUS fois plus."
+    e = lambda_loc(l0, g_pred) - lambda_loc(l0, g_cib)
+    return jnp.mean(jnp.where(e < 0, -POIDS_SOUS * e, e))
+
 def loss_cfl(params, U0s, cibles):
-    log_r_cib, g_cib = cibles
+    log_r_cib, g_cib, l0 = cibles
     log_r_pred, g_pred = jax.vmap(lambda u: predict_cfl(params, u))(U0s)
     loss_r = jnp.mean(jnp.abs(log_r_pred - log_r_cib))
-    e      = g_pred - g_cib
-    loss_g = jnp.mean(jnp.where(e < 0, -POIDS_SOUS * e, e))
+    loss_g = loss_masque(g_pred, g_cib, l0)
     return loss_r + loss_g, {"loss_r": loss_r, "loss_g": loss_g}
 
 loss_fn = jax.jit(loss_cfl)

@@ -13,7 +13,7 @@ import optax
 from cfl.network import model_cfl
 from network_parameters import x, PAS_PAR_EPOCH, N_VAL_TRAJ, batch_size, nb_epoch
 from initial_data import generate_initial_data_euler
-from loss_cfl import cibles_cfl, loss_fn, make_train_step
+from loss_cfl import cibles_cfl, loss_fn, loss_masque, make_train_step
 
 # mêmes réglages que le modèle de flux (network_parameters.py)
 N_TRAJ    = batch_size                 # CI neuves par pas
@@ -39,6 +39,8 @@ u0s_val, cibles_val = generate_batch_jit(key_val, N_VAL)
 r_val = jnp.exp(cibles_val[0])
 print(f"Validation : {N_VAL} CI, r = T*/T0 : min={float(r_val.min()):.3f}, moyenne={float(r_val.mean()):.3f}, "
       f"max={float(r_val.max()):.3f}")
+_, g_val, l0_val = cibles_val
+print(f"Repère : loss g si g = 0 partout = {float(loss_masque(0.0 * g_val, g_val, l0_val)):.5f}")
 
 params = model_cfl.init(key_init, jnp.ones((3, x.shape[0])))
 print(f"Nombre de paramètres : {sum(p.size for p in jax.tree_util.tree_leaves(params)):,}")
